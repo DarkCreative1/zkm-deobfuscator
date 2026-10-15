@@ -65,11 +65,16 @@ public final class Main {
             + "  sites that were repaired. Nothing is guessed:" + nl
             + nl
             + "    str_patched      encrypted string literals restored" + nl
+            + "    salted_groups    ZKM seed values recovered for salted string" + nl
+            + "                     decryptors (printed only when non-zero)" + nl
             + "    str_skipped      sites left untouched because the pattern was not" + nl
             + "                     recognised. Non-zero means the jar is not fully" + nl
             + "                     clean." + nl
             + "    int_patched      recovered integer constants" + nl
-            + "    int_unresolved   integer sites that stayed opaque" + nl
+            + "    int_unresolved   integer sites that stayed opaque. ZKM threads" + nl
+            + "                     its key through the call graph; the pipeline" + nl
+            + "                     follows it, and only sites whose seed comes" + nl
+            + "                     from outside the jar stay here." + nl
             + "    handlers_removed fake exception handlers and their try blocks" + nl
             + "    flow_folded      opaque predicates and constant branches folded" + nl
             + "    dead_removed     dead stores and unreachable code" + nl
@@ -161,6 +166,7 @@ public final class Main {
                 + " dead_removed=" + s.deadRemoved() + " ref_inlined=" + s.refInlined()
                 + " param_calls=" + s.paramCalls() + " param_callees=" + s.paramCallees()
                 + " renamed=" + s.renamed());
+        if (s.saltedGroups() > 0) System.out.println("  salted_groups=" + s.saltedGroups());
         if (!s.strSkipped().isEmpty()) System.out.println("  str_skipped=" + s.strSkipped().size());
         if (!s.intUnresolved().isEmpty()) System.out.println("  int_unresolved=" + s.intUnresolved().size());
         if (output != null) {

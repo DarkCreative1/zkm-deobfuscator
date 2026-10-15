@@ -1593,6 +1593,7 @@ public final class Rewriter {
         if (refl) return 0;
         Set<String> cand = new HashSet<>();
         Map<String, String> desc = new HashMap<>();
+        Map<String, Object> constValue = new HashMap<>();
         for (ClassNode cn : classes.values())
             for (FieldNode f : cn.fields) {
                 if ((f.access & Opcodes.ACC_STATIC) == 0) continue;
@@ -1601,6 +1602,7 @@ public final class Rewriter {
                 if (written.contains(k)) continue;
                 cand.add(k);
                 desc.put(k, f.desc);
+                constValue.put(k, f.value);
             }
         if (cand.isEmpty()) return 0;
         int n = 0;
@@ -1610,10 +1612,25 @@ public final class Rewriter {
                     if (x.getOpcode() != Opcodes.GETSTATIC || !(x instanceof FieldInsnNode fi)) continue;
                     String k = fi.owner + "." + fi.name;
                     if (!cand.contains(k)) continue;
-                    m.instructions.set(x, defaultOf(desc.get(k)));
+                    // A static final field carries its value in the ConstantValue
+                    // attribute once the class initialiser has been folded away.
+                    // Substituting the type default there silently rewrites the
+                    // constant to zero and changes program behaviour.
+                    AbstractInsnNode lit = literalOf(constValue.get(k), desc.get(k));
+                    if (lit == null) continue;
+                    m.instructions.set(x, lit);
                     n++;
                 }
         return n;
+    }
+
+    /** {@code ConstantValue} when the field has one, otherwise the type default. */
+    private static AbstractInsnNode literalOf(Object value, String desc) {
+        if (value != null) {
+            AbstractInsnNode lit = literalFor(value, desc);
+            if (lit != null) return lit;
+        }
+        return defaultOf(desc);
     }
 
     public static Set<String> listedButUnusable(Map<String, ClassNode> classes,

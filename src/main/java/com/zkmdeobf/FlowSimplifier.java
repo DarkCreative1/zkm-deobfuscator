@@ -351,9 +351,21 @@ public final class FlowSimplifier {
 
     public static int foldMethod(ClassNode cn, MethodNode m,
                                  Map<String, Const> consts, Map<String, String> getters) {
+        return foldMethod(cn, m, consts, getters, null);
+    }
+
+    /**
+     * @param seedLocals locals ZKM propagates its key through, when the
+     *                   whole-program analysis knows their value. ZKM builds
+     *                   opaque predicates out of them, so folding them removes
+     *                   the whole seed chain.
+     */
+    public static int foldMethod(ClassNode cn, MethodNode m,
+                                 Map<String, Const> consts, Map<String, String> getters,
+                                 Map<Integer, Object> seedLocals) {
         if (Rewriter.hasJsrRet(m)) return 0;
         int n = 0;
-        n += foldBranches(cn, m, consts, getters);
+        n += foldBranches(cn, m, consts, getters, seedLocals);
         n += foldConstants(m);
         n += foldLongConstants(m);
         n += foldJumps(m);
@@ -529,7 +541,16 @@ public final class FlowSimplifier {
 
     static int foldBranches(ClassNode cn, MethodNode m,
                             Map<String, Const> consts, Map<String, String> getters) {
+        return foldBranches(cn, m, consts, getters, null);
+    }
+
+    static int foldBranches(ClassNode cn, MethodNode m,
+                            Map<String, Const> consts, Map<String, String> getters,
+                            Map<Integer, Object> seedLocals) {
         if (Rewriter.hasJsrRet(m)) return 0;
+        // A seed value only describes the local at method entry. If something
+        // writes the slot later the comparison must not be folded from it.
+        Set<Integer> reassigned = seedLocals == null ? Set.of() : reassignedSlots(m);
         int n = 0;
         List<AbstractInsnNode> ins = ClassIO.list(m);
         for (int k = 0; k < ins.size(); k++) {
@@ -547,8 +568,8 @@ public final class FlowSimplifier {
                 int pi = indexOf(ins, prev);
                 AbstractInsnNode qb = prevReal(ins, pi);
                 AbstractInsnNode qa = qb == null ? null : prevReal(ins, indexOf(ins, qb));
-                Long va = longOperand(cn, consts, qa);
-                Long vb = longOperand(cn, consts, qb);
+                Long va = longOperand(cn, consts, qa, seedLocals, reassigned);
+                Long vb = longOperand(cn, consts, qb, seedLocals, reassigned);
                 if (va != null && vb != null) {
                     int cmp = Long.compare(va, vb);
                     boolean taken = switch (op) {
@@ -560,8 +581,8 @@ public final class FlowSimplifier {
                         default -> cmp <= 0;
                     };
                     List<AbstractInsnNode> ops2 = new ArrayList<>();
-                    if (isProducedOperand(qa)) ops2.add(qa);
-                    if (isProducedOperand(qb)) ops2.add(qb);
+                    if (isProducedOperand(qa, seedLocals, reassigned)) ops2.add(qa);
+                    if (isProducedOperand(qb, seedLocals, reassigned)) ops2.add(qb);
                     ops2.add(prev);
                     // Only fold when the compare chain is self-contained:
                     // no other real instructions and no live labels between
@@ -721,7 +742,27 @@ public final class FlowSimplifier {
         return true;
     }
 
-    private static Long longOperand(ClassNode cn, Map<String, Const> consts, AbstractInsnNode n) {
+    private static Set<Integer> reassignedSlots(MethodNode m) {
+        Map<Integer, Integer> counts = new HashMap<>();
+        for (AbstractInsnNode x = m.instructions.getFirst(); x != null; x = x.getNext()) {
+            if (x instanceof VarInsnNode v) {
+                switch (v.getOpcode()) {
+                    case Opcodes.ISTORE, Opcodes.LSTORE, Opcodes.FSTORE,
+                         Opcodes.DSTORE, Opcodes.ASTORE -> counts.merge(v.var, 1, Integer::sum);
+                    default -> { }
+                }
+            } else if (x instanceof IincInsnNode i) {
+                counts.merge(i.var, 1, Integer::sum);
+            }
+        }
+        Set<Integer> o = new HashSet<>();
+        for (Map.Entry<Integer, Integer> e : counts.entrySet())
+            if (e.getValue() > 1) o.add(e.getKey());
+        return o;
+    }
+
+    private static Long longOperand(ClassNode cn, Map<String, Const> consts, AbstractInsnNode n,
+                                   Map<Integer, Object> seedLocals, Set<Integer> reassigned) {
         if (n == null) return null;
         Long c = constLong(n);
         if (c != null) return c;
@@ -729,13 +770,28 @@ public final class FlowSimplifier {
             Const k = consts.get(f.owner + "." + f.name);
             if (k instanceof LongConst lc) return lc.v();
         }
+        if (n instanceof VarInsnNode v && n.getOpcode() == Opcodes.LLOAD
+                && seedLocals != null && !reassigned.contains(v.var)) {
+            Object seed = seedLocals.get(v.var);
+            if (seed instanceof Long sl) return sl;
+        }
         return null;
     }
 
-    private static boolean isProducedOperand(AbstractInsnNode n) {
+    /**
+     * Whether an operand can be deleted together with the comparison it feeds.
+     * A propagated seed counts: its value is a known constant, so the load that
+     * pushes it carries no information.
+     */
+    private static boolean isProducedOperand(AbstractInsnNode n, Map<Integer, Object> seedLocals,
+                                           Set<Integer> reassigned) {
         if (n == null) return false;
         if (constLong(n) != null) return true;
-        return n.getOpcode() == Opcodes.GETSTATIC;
+        if (n.getOpcode() == Opcodes.GETSTATIC) return true;
+        if (n instanceof VarInsnNode v && n.getOpcode() == Opcodes.LLOAD
+                && seedLocals != null && !reassigned.contains(v.var)
+                && seedLocals.get(v.var) instanceof Long) return true;
+        return false;
     }
 
     private static Double doubleOperand(ClassNode cn, Map<String, Const> consts, AbstractInsnNode n) {

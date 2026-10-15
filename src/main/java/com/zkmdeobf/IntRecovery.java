@@ -54,7 +54,87 @@ public final class IntRecovery {
         return found.get(0);
     }
 
+    /**
+     * Parameters of the modern {@code (IJ)I}/{@code (IJ)J} integer lookup:
+     *
+     * <pre>
+     *   idx = arg ^ (int)(key &amp; mask) ^ indexXor;
+     *   return (int)(table[idx] ^ key);
+     * </pre>
+     *
+     * <p>Unlike {@link #params} this shape has no shuffle table, so the older
+     * matcher (which insists on both) never recognises it and every integer
+     * constant behind such a lookup stays opaque.</p>
+     */
+    public static LookupParams intParams(MethodNode lookup) {
+        if (lookup == null) return null;
+        Long mask = null;
+        Integer indexXor = null;
+        for (AbstractInsnNode n = lookup.instructions.getFirst(); n != null; n = n.getNext()) {
+            int op = n.getOpcode();
+            if (op == Opcodes.LAND && n.getPrevious() != null) {
+                Long v = longConst(n.getPrevious());
+                if (v != null && mask == null) mask = v;
+            } else if (op == Opcodes.IXOR && n.getPrevious() != null) {
+                Integer v = ClassIO.constInt(n.getPrevious());
+                if (v != null) indexXor = v;
+            }
+        }
+        if (mask == null || indexXor == null) return null;
+        return new LookupParams(mask, indexXor);
+    }
+
+    private static Long longConst(AbstractInsnNode n) {
+        if (n.getOpcode() == Opcodes.LCONST_0) return 0L;
+        if (n.getOpcode() == Opcodes.LCONST_1) return 1L;
+        if (n instanceof LdcInsnNode l && l.cst instanceof Long v) return v;
+        return null;
+    }
+
+    /**
+     * The raw {@code long[]} table a lookup method reads. The field is taken
+     * from the lookup itself, so a class with several long tables cannot be
+     * mismatched, and the runtime value is exact.
+     */
+    public static long[] lookupTable(ClassNode cn, MethodNode lookup, ClassLoader loader) {
+        String field = null;
+        for (AbstractInsnNode n = lookup.instructions.getFirst(); n != null; n = n.getNext()) {
+            if (n.getOpcode() == Opcodes.GETSTATIC && n instanceof FieldInsnNode f
+                    && f.desc.equals("[J") && f.owner.equals(cn.name)) {
+                field = f.name;
+            }
+        }
+        if (field == null) return null;
+        if (loader != null) {
+            try {
+                Class<?> c = Class.forName(cn.name.replace('/', '.'), true, loader);
+                java.lang.reflect.Field f = c.getDeclaredField(field);
+                f.setAccessible(true);
+                long[] a = (long[]) f.get(null);
+                if (a != null && a.length > 0) return a;
+            } catch (Throwable ignored) {
+                // fall through to the static extraction
+            }
+        }
+        TableExtractor.Tables t = TableExtractor.extract(cn);
+        if (t != null && !t.longs().isEmpty()) {
+            long[] a = new long[t.longs().size()];
+            for (int i = 0; i < a.length; i++) a[i] = t.longs().get(i);
+            return a;
+        }
+        return null;
+    }
+
     public static List<Site> sites(ClassNode cn, MethodNode m, String desc) {
+        return sites(cn, m, desc, null);
+    }
+
+    /**
+     * @param seed values of locals that are only known from the callers, or
+     *             {@code null}. See {@link SeedResolver}.
+     */
+    public static List<Site> sites(ClassNode cn, MethodNode m, String desc,
+                                   Map<Integer, Object> seed) {
         List<Site> o = new ArrayList<>();
         List<AbstractInsnNode> ins = ClassIO.list(m);
         List<Integer> realIdx = new ArrayList<>();
@@ -107,8 +187,22 @@ public final class IntRecovery {
                 }
                 if (found >= 0) { nk2 = ins.get(found); arg = ClassIO.constInt(nk2); }
             }
-            if (key != null && arg != null)
+            if (key != null && arg != null) {
                 o.add(new Site(m.name, m.desc, arg, key, nk2, n, nk1));
+                continue;
+            }
+
+            // ZKM also obfuscates the key itself: the call site pushes
+            // `ldc2_w K; lload seed; lxor` instead of a plain literal, and the
+            // argument may be wrapped in constant arithmetic. Fold the whole
+            // push window, using the propagated seed for locals that the body
+            // alone cannot resolve.
+            ConstEval.Args ev = ConstEval.eval(m, mi, seed);
+            if (ev == null) continue;
+            Object[] v = ev.values();
+            if (v[0] instanceof Integer ai && v[1] instanceof Long kl) {
+                o.add(new Site(m.name, m.desc, ai, kl, ev.start(), n, null));
+            }
         }
         return o;
     }
@@ -117,6 +211,39 @@ public final class IntRecovery {
         List<Site> o = new ArrayList<>();
         o.addAll(sites(cn, m, "(IJ)I"));
         o.addAll(sites(cn, m, "(IJ)J"));
+        return o;
+    }
+
+    /**
+     * Reports {@code (IJ)I}/{@code (IJ)J} call sites whose operands still cannot
+     * be folded, so a jar that carries opaque integers says so instead of
+     * looking clean.
+     *
+     * <p>ZKM writes the key as {@code LDC ^ <per-method seed>} and threads that
+     * seed through the call graph. {@link SeedResolver} recovers it in most
+     * cases; what is left here is the residue where a seed comes from outside
+     * the jar or from a value the analysis cannot prove.</p>
+     *
+     * @param handled call sites {@link #sites} already claimed
+     */
+    public static List<String> opaqueSites(ClassNode cn, MethodNode m,
+                                           Set<AbstractInsnNode> handled) {
+        return opaqueSites(cn, m, handled, null);
+    }
+
+    public static List<String> opaqueSites(ClassNode cn, MethodNode m,
+                                           Set<AbstractInsnNode> handled,
+                                           Map<Integer, Object> seed) {
+        List<String> o = new ArrayList<>();
+        for (AbstractInsnNode n = m.instructions.getFirst(); n != null; n = n.getNext()) {
+            if (!(n instanceof MethodInsnNode mi) || n.getOpcode() != Opcodes.INVOKESTATIC) continue;
+            if (!mi.desc.equals("(IJ)I") && !mi.desc.equals("(IJ)J")) continue;
+            if (handled.contains(n)) continue;
+            ConstEval.Args ev = ConstEval.eval(m, mi, seed);
+            if (ev == null) continue;
+            if (ev.allKnown()) continue;
+            o.add(cn.name + "::" + m.name + m.desc + " anahtar-cozulemedi");
+        }
         return o;
     }
 

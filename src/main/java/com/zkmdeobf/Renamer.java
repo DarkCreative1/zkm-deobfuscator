@@ -73,7 +73,73 @@ public final class Renamer {
                 }
             }
         }
+        map.putAll(inheritedOwners(classes, map));
         return map;
+    }
+
+    /**
+     * Adds a mapping for every in-jar subclass that <em>inherits</em> a renamed
+     * member.
+     *
+     * <p>The JVM resolves {@code invokevirtual Sub.m()} to the declaration in a
+     * superclass, so obfuscated code happily calls a member through a subclass
+     * owner. The remapper only rewrites {@code owner.name+desc} pairs it was
+     * given, so renaming the declaration alone would leave those call sites
+     * pointing at a member that no longer exists.</p>
+     */
+    private static Map<String, String> inheritedOwners(Map<String, ClassNode> classes,
+                                                       Map<String, String> map) {
+        Map<String, String> extra = new LinkedHashMap<>();
+        for (Map.Entry<String, String> e : map.entrySet()) {
+            String key = e.getKey();
+            int dot = key.indexOf('.');
+            if (dot < 0) continue;                       // class rename
+            String owner = key.substring(0, dot);
+            String member = key.substring(dot + 1);
+            ClassNode decl = classes.get(owner + ".class");
+            if (decl == null) continue;
+            String mName = member;
+            String mDesc = null;
+            int par = member.indexOf('(');
+            if (par >= 0) {
+                mName = member.substring(0, par);
+                mDesc = member.substring(par);
+            }
+            for (ClassNode other : classes.values()) {
+                if (other == decl) continue;
+                if (!isSubtype(classes, other.name, owner)) continue;
+                if (declares(other, mName, mDesc)) continue;
+                String k = other.name + "." + member;
+                if (map.containsKey(k) || extra.containsKey(k)) continue;
+                extra.put(k, e.getValue());
+            }
+        }
+        return extra;
+    }
+
+    private static boolean declares(ClassNode cn, String name, String desc) {
+        if (desc == null) {
+            for (FieldNode f : cn.fields) if (f.name.equals(name)) return true;
+            return false;
+        }
+        for (MethodNode m : cn.methods) if (m.name.equals(name) && m.desc.equals(desc)) return true;
+        return false;
+    }
+
+    private static boolean isSubtype(Map<String, ClassNode> classes, String sub, String sup) {
+        Set<String> seen = new HashSet<>();
+        Deque<String> q = new ArrayDeque<>();
+        q.add(sub);
+        while (!q.isEmpty()) {
+            String cur = q.poll();
+            if (cur == null || !seen.add(cur)) continue;
+            if (cur.equals(sup)) return true;
+            ClassNode cn = classes.get(cur + ".class");
+            if (cn == null) continue;
+            if (cn.superName != null) q.add(cn.superName);
+            if (cn.interfaces != null) q.addAll(cn.interfaces);
+        }
+        return false;
     }
 
     static boolean overridesSuper(Map<String, ClassNode> classes, ClassLoader loader,

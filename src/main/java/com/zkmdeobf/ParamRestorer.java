@@ -426,119 +426,177 @@ public final class ParamRestorer {
         return false;
     }
 
+    /**
+     * Resolves the packed call at {@code ins.get(k)} to its plan key, or
+     * {@code null} when no plan covers it.
+     */
+    private static String planKey(Map<String, ClassNode> classes, MethodInsnNode mi,
+                                  Map<String, String> newDescs) {
+        if (!mi.desc.startsWith("([Ljava/lang/Object;)")) return null;
+        if (newDescs.containsKey(mi.owner + "." + mi.name + mi.desc))
+            return mi.owner + "." + mi.name + mi.desc;
+        String decl = declaringOwner(classes, mi.owner, mi.name, mi.desc);
+        if (decl == null) return null;
+        String key = decl + "." + mi.name + mi.desc;
+        return newDescs.containsKey(key) ? key : null;
+    }
+
+    /**
+     * Pure predicate: returns the first instruction of the argument window that
+     * {@link #applyRewrite} would delete, or {@code null} when this call site
+     * cannot be converted safely.
+     *
+     * <p>Kept separate from the mutation so the plan can be dry-run over the
+     * whole jar first: a callee whose descriptor is restored while even one
+     * caller keeps the packed descriptor produces a jar that throws
+     * {@code NoSuchMethodError} at run time.</p>
+     */
+    private static AbstractInsnNode rewriteStart(MethodNode m, List<AbstractInsnNode> ins, int k,
+                                                 String nd) {
+        int arity = Type.getArgumentTypes(nd).length;
+        if (arity == 0) {
+            int arrNew0 = -1;
+            for (int j = k - 1; j >= 0; j--) {
+                AbstractInsnNode q = ins.get(j);
+                int op = q.getOpcode();
+                if (op < 0) continue;
+                if (op == Opcodes.ANEWARRAY && q instanceof TypeInsnNode
+                        && ((TypeInsnNode) q).desc.equals("java/lang/Object")) {
+                    arrNew0 = j;
+                    break;
+                }
+                break;
+            }
+            if (arrNew0 < 0) return null;
+
+            int sj = arrNew0 - 1;
+            while (sj >= 0 && ins.get(sj).getOpcode() < 0) sj--;
+            Integer sz0 = (sj >= 0) ? ClassIO.constInt(ins.get(sj)) : null;
+            if (sz0 == null || sz0 != 0) return null;
+
+            for (int j = sj; j < k; j++) {
+                if (ins.get(j).getOpcode() == Opcodes.AASTORE) return null;
+            }
+            AbstractInsnNode from0 = ins.get(sj);
+            if (!rangeClean(m, from0, ins.get(k))) return null;
+            if (!callerRangeOk(from0, ins.get(k))) return null;
+            return from0;
+        }
+
+        int aastore = -1;
+        for (int j = k - 1; j >= 0; j--) {
+            if (ins.get(j).getOpcode() == Opcodes.AASTORE) { aastore = j; break; }
+            int op = ins.get(j).getOpcode();
+            if (op == Opcodes.ANEWARRAY || op < 0) break;
+        }
+        if (aastore < 0) return null;
+        int arrNew = -1, arrSize = -1;
+        for (int j = aastore; j >= 0; j--) {
+            int op = ins.get(j).getOpcode();
+            if (op == Opcodes.ANEWARRAY && ins.get(j) instanceof TypeInsnNode
+                    && ((TypeInsnNode) ins.get(j)).desc.equals("java/lang/Object")) {
+                arrNew = j;
+                if (j > 0) {
+                    Integer sz = ClassIO.constInt(ins.get(j - 1));
+                    if (sz != null) arrSize = sz;
+                }
+                break;
+            }
+        }
+        if (arrNew < 0 || arrSize < 0 || arrSize != arity) return null;
+
+        AbstractInsnNode from = ins.get(arrNew);
+        if (arrNew > 0 && ClassIO.constInt(ins.get(arrNew - 1)) != null) from = ins.get(arrNew - 1);
+        if (!rangeClean(m, from, ins.get(k))) return null;
+        if (!callerRangeOk(from, ins.get(k))) return null;
+        return from;
+    }
+
+    /** Deletes {@code [from, call)} and switches the call to the restored descriptor. */
+    private static void applyRewrite(MethodNode m, AbstractInsnNode from, MethodInsnNode call,
+                                     String nd) {
+        call.desc = nd;
+        AbstractInsnNode x = from;
+        while (true) {
+            AbstractInsnNode nx = x.getNext();
+            if (x != call && x.getOpcode() >= 0) m.instructions.remove(x);
+            if (x == call) break;
+            x = nx;
+        }
+    }
+
     public static int rewriteCallers(Map<String, ClassNode> classes, Map<String, String> newDescs) {
         int n = 0;
         for (ClassNode cn : classes.values()) {
             for (MethodNode m : cn.methods) {
                 if (Rewriter.hasJsrRet(m)) continue;
-                List<AbstractInsnNode> ins = ClassIO.list(m);
-                for (int k = 0; k < ins.size(); k++) {
-                    AbstractInsnNode cur = ins.get(k);
-                    if (cur.getOpcode() != Opcodes.INVOKESTATIC
-                            && cur.getOpcode() != Opcodes.INVOKEVIRTUAL
-                            && cur.getOpcode() != Opcodes.INVOKEINTERFACE) continue;
-                    if (!(cur instanceof MethodInsnNode mi)) continue;
-                    if (!mi.desc.startsWith("([Ljava/lang/Object;)")) continue;
-                    String nd = newDescs.get(mi.owner + "." + mi.name + mi.desc);
-                    if (nd == null) {
-
-                        String decl = declaringOwner(classes, mi.owner, mi.name, mi.desc);
-                        if (decl != null) nd = newDescs.get(decl + "." + mi.name + mi.desc);
-                    }
-                    if (nd == null) continue;
-                    int arity = Type.getArgumentTypes(nd).length;
-
-                    if (arity == 0) {
-                        int arrNew0 = -1;
-                        for (int j = k - 1; j >= 0; j--) {
-                            AbstractInsnNode q = ins.get(j);
-                            int op = q.getOpcode();
-                            if (op < 0) continue;
-                            if (op == Opcodes.ANEWARRAY && q instanceof TypeInsnNode
-                                    && ((TypeInsnNode) q).desc.equals("java/lang/Object")) {
-                                arrNew0 = j;
-                                break;
-                            } else {
-                                break;
-                            }
-                        }
-                        if (arrNew0 < 0) continue;
-
-                        int sj = arrNew0 - 1;
-                        while (sj >= 0 && ins.get(sj).getOpcode() < 0) sj--;
-                        Integer sz0 = (sj >= 0) ? ClassIO.constInt(ins.get(sj)) : null;
-                        if (sz0 == null || sz0 != 0) continue;
-
-                        boolean hasStore = false;
-                        for (int j = sj; j < k; j++) {
-                            if (ins.get(j).getOpcode() == Opcodes.AASTORE) { hasStore = true; break; }
-                        }
-                        if (hasStore) continue;
-                        AbstractInsnNode from0 = ins.get(sj);
-                        if (!rangeClean(m, from0, cur)) continue;
-                        if (!callerRangeOk(from0, cur)) continue;
-                        mi.desc = nd;
-                        AbstractInsnNode x = from0;
-                        while (true) {
-                            AbstractInsnNode nx = x.getNext();
-                            if (x != cur && x.getOpcode() >= 0) m.instructions.remove(x);
-                            if (x == cur) break;
-                            x = nx;
-                        }
+                boolean again = true;
+                while (again) {
+                    again = false;
+                    List<AbstractInsnNode> ins = ClassIO.list(m);
+                    for (int k = 0; k < ins.size(); k++) {
+                        AbstractInsnNode cur = ins.get(k);
+                        if (cur.getOpcode() != Opcodes.INVOKESTATIC
+                                && cur.getOpcode() != Opcodes.INVOKEVIRTUAL
+                                && cur.getOpcode() != Opcodes.INVOKEINTERFACE) continue;
+                        if (!(cur instanceof MethodInsnNode mi)) continue;
+                        String key = planKey(classes, mi, newDescs);
+                        if (key == null) continue;
+                        String nd = newDescs.get(key);
+                        AbstractInsnNode from = rewriteStart(m, ins, k, nd);
+                        if (from == null) continue;
+                        applyRewrite(m, from, mi, nd);
                         n++;
-                        ins = ClassIO.list(m);
-                        k = -1;
-                        continue;
+                        again = true;
+                        break;
                     }
-
-                    int aastore = -1;
-                    for (int j = k - 1; j >= 0; j--) {
-                        if (ins.get(j).getOpcode() == Opcodes.AASTORE) { aastore = j; break; }
-                        int op = ins.get(j).getOpcode();
-                        if (op == Opcodes.ANEWARRAY || op < 0) break;
-                    }
-                    if (aastore < 0) continue;
-                    int arrNew = -1, arrSize = -1;
-                    for (int j = aastore; j >= 0; j--) {
-                        int op = ins.get(j).getOpcode();
-                        if (op == Opcodes.ANEWARRAY && ins.get(j) instanceof TypeInsnNode
-                                && ((TypeInsnNode) ins.get(j)).desc.equals("java/lang/Object")) {
-                            arrNew = j;
-                            if (j > 0) {
-                                Integer sz = ClassIO.constInt(ins.get(j - 1));
-                                if (sz != null) arrSize = sz;
-                            }
-                            break;
-                        }
-                    }
-                    if (arrNew < 0) continue;
-
-                    if (arrSize < 0) continue;
-
-                    if (arrSize != arity) continue;
-
-                    AbstractInsnNode from = ins.get(arrNew);
-                    if (arrNew > 0 && ClassIO.constInt(ins.get(arrNew - 1)) != null
-                            && arrSize >= 0) from = ins.get(arrNew - 1);
-
-                    if (!rangeClean(m, from, cur)) continue;
-                    if (!callerRangeOk(from, cur)) continue;
-                    mi.desc = nd;
-                    AbstractInsnNode x = from;
-                    while (true) {
-                        AbstractInsnNode nx = x.getNext();
-
-                        if (x != cur && x.getOpcode() >= 0) m.instructions.remove(x);
-                        if (x == cur) break;
-                        x = nx;
-                    }
-                    n++;
-                    ins = ClassIO.list(m);
-                    k = -1;
                 }
             }
         }
         return n;
+    }
+
+    /**
+     * Drops plans whose call sites cannot all be converted.
+     *
+     * <p>Restoring a callee signature while a caller still pushes the packed
+     * {@code Object[]} yields a class that links but throws
+     * {@code NoSuchMethodError} at run time, so a partially convertible callee
+     * must keep its obfuscated shape.</p>
+     */
+    static void retainRewritable(Map<String, ClassNode> classes,
+                                 Map<Plan, ClassNode> plans, Map<String, String> newDescs) {
+        Map<String, int[]> stats = new HashMap<>();
+        for (ClassNode cn : classes.values()) {
+            for (MethodNode m : cn.methods) {
+                List<AbstractInsnNode> ins = ClassIO.list(m);
+                boolean frozen = Rewriter.hasJsrRet(m);
+                for (int k = 0; k < ins.size(); k++) {
+                    AbstractInsnNode cur = ins.get(k);
+                    if (!(cur instanceof MethodInsnNode mi)) continue;
+                    if (cur.getOpcode() != Opcodes.INVOKESTATIC
+                            && cur.getOpcode() != Opcodes.INVOKEVIRTUAL
+                            && cur.getOpcode() != Opcodes.INVOKEINTERFACE) continue;
+                    String key = planKey(classes, mi, newDescs);
+                    if (key == null) continue;
+                    int[] s = stats.computeIfAbsent(key, x -> new int[2]);
+                    s[0]++;
+                    if (!frozen && rewriteStart(m, ins, k, newDescs.get(key)) != null) s[1]++;
+                }
+            }
+        }
+        Set<Plan> drop = new HashSet<>();
+        for (Map.Entry<Plan, ClassNode> e : plans.entrySet()) {
+            String key = e.getValue().name + "." + e.getKey().callee().name + e.getKey().callee().desc;
+            int[] s = stats.get(key);
+            if (s == null) continue;
+            if (s[1] != s[0]) drop.add(e.getKey());
+        }
+        for (Plan p : drop) plans.remove(p);
+        newDescs.clear();
+        for (Map.Entry<Plan, ClassNode> e : plans.entrySet())
+            newDescs.put(e.getValue().name + "." + e.getKey().callee().name
+                    + e.getKey().callee().desc, e.getKey().newDesc());
     }
 
     // ZKM callers pre-push the actual arguments BELOW the array construction

@@ -17,7 +17,8 @@ public final class Pipeline {
     public record Stats(int strPatched, List<String> strSkipped, int intPatched,
                         List<String> intUnresolved, int handlersRemoved,
                         int flowFolded, int deadRemoved, int refInlined,
-                        int paramCalls, int paramCallees, int renamed, int classes) {}
+                        int paramCalls, int paramCallees, int renamed, int classes,
+                        int saltedGroups) {}
     public record Result(Map<String, byte[]> jar, Stats stats, boolean verified, String verifyLog) {}
 
     public static Result deobfuscateJar(String input) throws Exception {
@@ -25,7 +26,16 @@ public final class Pipeline {
         Map<String, byte[]> raw = ClassIO.readRaw(input);
         staticTableCache.clear();
         tableCache.clear();
-        int strP = 0, intP = 0, handR = 0, fold = 0, dead = 0, refIn = 0;
+        // Recover ZKM's per-method seed before anything mutates the classes: the
+        // value only reaches a method through a parameter, so it has to be
+        // derived from the whole call graph while the code is still intact.
+        Map<String, Map<Integer, Object>> seeds;
+        try {
+            seeds = SeedResolver.resolve(classes);
+        } catch (Throwable t) {
+            seeds = Map.of();
+        }
+        int strP = 0, intP = 0, handR = 0, fold = 0, dead = 0, refIn = 0, strSaltedGroups = 0;
         List<String> strSkip = new ArrayList<>(), intUnres = new ArrayList<>();
         URLClassLoader dyn = dynLoader(input);
         Map<String, ClassNode> finalClasses = classes;
@@ -38,6 +48,18 @@ public final class Pipeline {
                 try {
 
                 for (MethodNode mm : cn.methods) Rewriter.inlineJsr(mm);
+
+                // Salted (III) decryptors first: those call sites hide their
+                // arguments behind arithmetic, so the literal matchers below
+                // would never see them.
+                try {
+                    StringRecovery.Result sr = StringRecovery.recover(cn, dyn, classSeeds(seeds, cn));
+                    strP += sr.patched();
+                    strSaltedGroups += sr.groups();
+                    if (sr.unresolved() > 0) strSkip.addAll(sr.notes());
+                } catch (Throwable t) {
+                    strSkip.add(cn.name + " string-recovery-error:" + t.getClass().getSimpleName());
+                }
 
                 List<LookupRecovery.Found> plains = LookupRecovery.recoverLayout(cn);
                 if (plains.isEmpty()) plains = LookupRecovery.recoverDirect(cn);
@@ -133,23 +155,46 @@ public final class Pipeline {
 
                 for (MethodNode m : cn.methods) {
                     List<IntRecovery.Site> sites = new ArrayList<>();
-                    sites.addAll(IntRecovery.sites(cn, m, "(IJ)I"));
-                    sites.addAll(IntRecovery.sites(cn, m, "(IJ)J"));
+                    Map<Integer, Object> seed = seedFor(seeds, cn, m);
+                    sites.addAll(IntRecovery.sites(cn, m, "(IJ)I", seed));
+                    sites.addAll(IntRecovery.sites(cn, m, "(IJ)J", seed));
+                    java.util.Set<AbstractInsnNode> handled = new java.util.HashSet<>();
+                    // One method has one seed, so a seed that produces a value
+                    // contradicting the real lookup is wrong for every site in
+                    // the method. Nothing from it is written.
+                    boolean seedSuspect = false;
                     for (IntRecovery.Site s : sites) {
-                        Object v = staticIntValue(cn, s, classes, dyn);
-                        if (v == null && dyn != null) v = dynInvoke(dyn, cn, m, s);
-                        if (v == null) { intUnres.add(cn.name + "::" + s.mName() + "@" + s.arg()); continue; }
+                        if (s.invoke() != null) handled.add(s.invoke());
+                        Object stat = staticIntValue(cn, s, classes, dyn);
+                        Object run = dyn == null ? null : dynInvoke(dyn, cn, m, s);
+                        if (stat != null && run != null && !stat.equals(run)) {
+                            // The static value contradicts what the real lookup
+                            // returns: the key (and with it the seed) is wrong.
+                            seedSuspect = true;
+                            intUnres.add(cn.name + "::" + s.mName() + " seed-catisti");
+                            continue;
+                        }
+                        Object v = stat != null ? stat : run;
+                        if (v == null || seedSuspect) {
+                            intUnres.add(cn.name + "::" + s.mName() + "@" + s.arg());
+                            continue;
+                        }
                         boolean ok;
                         if (s.hasGap()) {
-
                             ok = Rewriter.patchCallSiteKeepMiddle(m, s.from(),
                                     s.keyPush(), s.invoke(), v);
                         } else {
                             ok = Rewriter.patchCallSite(m, s.from(), s.invoke(), v);
                         }
                         if (ok) intP++;
-                        else intUnres.add(cn.name + "::" + s.mName() + "@" + s.arg() + " guvensiz");
+                        else {
+                            intUnres.add(cn.name + "::" + s.mName() + "@" + s.arg() + " guvensiz");
+                            seedSuspect = true;
+                        }
                     }
+                    // Sites whose key is threaded through a parameter cannot be
+                    // folded at all; report them so the run does not look clean.
+                    intUnres.addAll(IntRecovery.opaqueSites(cn, m, handled, seed));
                 }
 
                 java.util.Set<String> reflectiveForFlow =
@@ -162,11 +207,12 @@ public final class Pipeline {
                             : new HashMap<>(FlowSimplifier.unwrittenDefaultsFiltered(classes, reflectiveForFlow));
                     if (round == 1) cc.putAll(FlowSimplifier.clinitConstants(cn, classes));
                     for (MethodNode m : cn.methods) {
-                        fold += FlowSimplifier.foldMethod(cn, m, cc, gg);
+                        Map<Integer, Object> foldSeed = seedFor(seeds, cn, m);
+                        fold += FlowSimplifier.foldMethod(cn, m, cc, gg, foldSeed);
                         fold += Rewriter.stripNops(m);
                         fold += Rewriter.propagateCopies(classes, cn, m);
                         fold += Rewriter.removeDeadStores(cn, m);
-                        fold += FlowSimplifier.foldMethod(cn, m, cc, gg);
+                        fold += FlowSimplifier.foldMethod(cn, m, cc, gg, foldSeed);
                         Rewriter.collapseGotos(m);
                         dead += Rewriter.removeDeadCode(m);
                     }
@@ -277,6 +323,11 @@ public final class Pipeline {
                 strSkip.add("param-consistency-error");
             }
             try {
+                ParamRestorer.retainRewritable(classes, plans, newDescs);
+            } catch (Throwable t) {
+                strSkip.add("param-caller-check-error:" + t.getClass().getSimpleName());
+            }
+            try {
                 int paramCalls0 = ParamRestorer.rewriteCallers(classes, newDescs);
                 paramCalls += paramCalls0;
             } catch (Throwable t) {
@@ -319,6 +370,42 @@ public final class Pipeline {
                 dead += Rewriter.removeDeadFields(classes, regenedAll, manufactured, origFields);
             } catch (Throwable t) {
                 strSkip.add("final-field-cleanup-error:" + t.getClass().getSimpleName());
+            }
+
+            try {
+                // Cutting one dead argument makes more of them dead, so the
+                // neutralisation and the cleanup that exposes the next link
+                // alternate until nothing changes.
+                java.util.Set<String> reflOpt2 = Renamer.reflectiveNames(classes);
+                for (int round = 0; round < 40; round++) {
+                    int cut;
+                    try {
+                        cut = DeadArgs.neutralize(classes);
+                    } catch (Throwable t) {
+                        strSkip.add("dead-arg-error:" + t.getClass().getSimpleName());
+                        break;
+                    }
+                    fold += FlowSimplifier.optimisticFoldFiltered(classes, reflOpt2);
+                    for (ClassNode cn2 : classes.values())
+                        for (MethodNode mm2 : cn2.methods) {
+                            java.util.Map<String, FlowSimplifier.Const> cc2 =
+                                    FlowSimplifier.unwrittenDefaultsFiltered(classes, reflOpt2);
+                            cc2.putAll(FlowSimplifier.clinitConstants(cn2, classes));
+                            Map<Integer, Object> mm2Seed = seedFor(seeds, cn2, mm2);
+                            fold += FlowSimplifier.foldMethod(cn2, mm2, cc2,
+                                    FlowSimplifier.trivialGetters(cn2), mm2Seed);
+                            fold += Rewriter.stripNops(mm2);
+                            fold += Rewriter.propagateCopies(classes, cn2, mm2);
+                            fold += Rewriter.removeDeadStores(cn2, mm2);
+                            Rewriter.collapseGotos(mm2);
+                            dead += Rewriter.removeDeadCode(mm2);
+                        }
+                    dead += Rewriter.removeDeadMethods(classes);
+                    dead += Rewriter.removeDeadFields(classes, regenedAll, manufactured, origFields);
+                    if (cut == 0) break;
+                }
+            } catch (Throwable t) {
+                strSkip.add("dead-arg-cleanup-error:" + t.getClass().getSimpleName());
             }
 
             try {
@@ -394,7 +481,7 @@ public final class Pipeline {
         Verify r = verifyRefs(out);
         if (v.ok() && !r.ok()) v = new Verify(false, v.log() + " | referans: " + r.log());
         return new Result(out, new Stats(strP, strSkip, intP, intUnres, handR, fold, dead,
-                refIn, paramCalls, paramCallees, renamed, classes.size()),
+                refIn, paramCalls, paramCallees, renamed, classes.size(), strSaltedGroups),
                 v.ok(), v.log());
     }
 
@@ -454,11 +541,67 @@ public final class Pipeline {
                 }
             if (cn.superName == null) break;
             org.objectweb.asm.tree.ClassNode up = cs.get(cn.superName);
-
-            if (up == null) return true;
+            if (up == null) {
+                // The hierarchy leaves the jar here. Treating that as "the member
+                // probably lives outside" hides broken output: a callee whose
+                // descriptor was restored while a caller kept the packed one
+                // links fine but fails at run time. Ask the JVM instead.
+                Boolean ext = externalMethod(cn.superName, name, desc);
+                return ext == null || ext;
+            }
             cn = up;
         }
         return false;
+    }
+
+    /** {@code null} when the class or the answer cannot be determined. */
+    private static Boolean externalMethod(String owner, String name, String desc) {
+        try {
+            Class<?> c = Class.forName(owner.replace('/', '.'), false,
+                    ClassLoader.getSystemClassLoader());
+            java.lang.reflect.Method m = findMethod(c, name, desc, new HashSet<>());
+            return m != null;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    private static java.lang.reflect.Method findMethod(Class<?> c, String name, String desc,
+                                                       Set<Class<?>> seen) {
+        if (c == null || !seen.add(c)) return null;
+        try {
+            return c.getDeclaredMethod(name, paramTypes(desc));
+        } catch (Throwable ignored) {
+            // keep walking
+        }
+        for (Class<?> itf : c.getInterfaces()) {
+            java.lang.reflect.Method m = findMethod(itf, name, desc, seen);
+            if (m != null) return m;
+        }
+        return findMethod(c.getSuperclass(), name, desc, seen);
+    }
+
+    private static Class<?>[] paramTypes(String desc) throws ClassNotFoundException {
+        org.objectweb.asm.Type[] ts = org.objectweb.asm.Type.getArgumentTypes(desc);
+        Class<?>[] o = new Class<?>[ts.length];
+        for (int i = 0; i < ts.length; i++) o[i] = classOf(ts[i]);
+        return o;
+    }
+
+    private static Class<?> classOf(org.objectweb.asm.Type t) throws ClassNotFoundException {
+        return switch (t.getSort()) {
+            case org.objectweb.asm.Type.VOID -> void.class;
+            case org.objectweb.asm.Type.BOOLEAN -> boolean.class;
+            case org.objectweb.asm.Type.CHAR -> char.class;
+            case org.objectweb.asm.Type.BYTE -> byte.class;
+            case org.objectweb.asm.Type.SHORT -> short.class;
+            case org.objectweb.asm.Type.INT -> int.class;
+            case org.objectweb.asm.Type.FLOAT -> float.class;
+            case org.objectweb.asm.Type.LONG -> long.class;
+            case org.objectweb.asm.Type.DOUBLE -> double.class;
+            default -> Class.forName(t.getDescriptor().replace('/', '.')
+                    .replace(";", "").replace("[", "[") , false, ClassLoader.getSystemClassLoader());
+        };
     }
 
     private static boolean fieldExists(Map<String, org.objectweb.asm.tree.ClassNode> cs,
@@ -504,6 +647,26 @@ public final class Pipeline {
 
     private static final Map<String, TableExtractor.Tables> staticTableCache = new java.util.HashMap<>();
 
+    /** Propagated seed values of one method, or {@code null} when unknown. */
+    private static Map<Integer, Object> seedFor(Map<String, Map<Integer, Object>> seeds,
+                                                ClassNode cn, MethodNode m) {
+        if (seeds == null || seeds.isEmpty() || m == null) return null;
+        Map<Integer, Object> s = seeds.get(cn.name + "." + m.name + m.desc);
+        return s == null || s.isEmpty() ? null : s;
+    }
+
+    /** Same, keyed by {@code name + desc} so a pass can look up its own methods. */
+    private static Map<String, Map<Integer, Object>> classSeeds(
+            Map<String, Map<Integer, Object>> seeds, ClassNode cn) {
+        if (seeds == null || seeds.isEmpty()) return null;
+        Map<String, Map<Integer, Object>> o = new LinkedHashMap<>();
+        for (MethodNode m : cn.methods) {
+            Map<Integer, Object> s = seeds.get(cn.name + "." + m.name + m.desc);
+            if (s != null && !s.isEmpty()) o.put(m.name + m.desc, s);
+        }
+        return o.isEmpty() ? null : o;
+    }
+
     static Object staticIntValue(ClassNode cn, IntRecovery.Site s) {
         return staticIntValue(cn, s, null, null);
     }
@@ -524,18 +687,23 @@ public final class Pipeline {
             }
             if (lookup == null) return null;
             IntRecovery.LookupParams p = IntRecovery.params(cn, lookup);
+            if (p == null) p = IntRecovery.intParams(lookup);
             if (p == null) return null;
-            TableExtractor.Tables t = staticTableCache.get(cn.name);
-            if (t == null) {
-                t = TableExtractor.extract(cn);
-                if (t == null && classes != null)
-                    t = TableExtractor.extractViaEmulation(cn, classes, loader);
-                if (t == null) return null;
-                staticTableCache.put(cn.name, t);
+            long[] enc = IntRecovery.lookupTable(cn, lookup, loader);
+            if (enc == null) {
+                TableExtractor.Tables t = staticTableCache.get(cn.name);
+                if (t == null) {
+                    t = TableExtractor.extract(cn);
+                    if (t == null && classes != null)
+                        t = TableExtractor.extractViaEmulation(cn, classes, loader);
+                    if (t == null) return null;
+                    staticTableCache.put(cn.name, t);
+                }
+                if (t.longs().isEmpty()) return null;
+                enc = new long[t.longs().size()];
+                for (int i = 0; i < enc.length; i++) enc[i] = t.longs().get(i);
             }
-            if (t.longs().isEmpty()) return null;
-            long[] enc = new long[t.longs().size()];
-            for (int i = 0; i < enc.length; i++) enc[i] = t.longs().get(i);
+            if (enc.length == 0) return null;
             if (lookup.desc.equals("(IJ)I")) {
                 if (IntRecovery.isDesLookup(cn, lookup))
                     return (int) IntRecovery.recoverLongDes(s.arg(), s.key(), p.mask(), p.indexXor(), enc);

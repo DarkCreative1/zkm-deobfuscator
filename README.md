@@ -12,7 +12,6 @@ ZKM control-flow noise, and emits a verified runnable jar.
 Supported corpus builds: **ZKM 27.0.0** and **13.0.0**.
 
 Current version: **v1.0.3**
-
 ---
 
 ## Quick start
@@ -75,6 +74,7 @@ Exit codes:
 Counter meanings printed after a run:
 
 - `str_patched`: restored string literals
+- `salted_groups`: ZKM seeds recovered for salted string decryptors (printed only when non-zero)
 - `str_skipped`: string sites left untouched because the pattern was not recognised
 - `int_patched`: restored integer/long constants
 - `int_unresolved`: integer/long sites that remained opaque
@@ -94,7 +94,9 @@ The pipeline reverses ZKM transformations in dependency order:
 
 ```text
 read jar
-  -> string decryption
+  -> whole-program seed propagation
+  -> constant-expression folding of call-site arguments
+  -> string decryption (incl. salted decryptors)
   -> integer / long recovery
   -> reference resolver inlining
   -> parameter unpacking
@@ -112,6 +114,52 @@ Design rules:
 - Snapshot/rollback optimistic passes on mismatch.
 - Reflection-aware: risky rewrites are skipped when reflection is present.
 - Dynamic recovery is optional and can be disabled with `--no-dyn`.
+
+### Obfuscated call-site arguments
+
+ZKM does not always push literal arguments to its own helpers. A build can emit
+
+```text
+ldc    -1516086690        sipush 16653
+sipush -9153              ldc2_w 5303254598449615218L
+i2c                       lload_2
+ineg                      lxor
+iadd                      invokestatic lookup(int, long)
+invokestatic decrypt(int, int, int)
+```
+
+The literal matchers that read the two or three instructions in front of the
+call see nothing there, so every such site used to be left untouched. The
+pipeline now folds the whole push window first (`ConstEval`), including unary
+conversions, non-adjacent operands and locals whose value is provable from the
+method prologue.
+
+### Salted string decryptors
+
+ZKM 27 can encrypt a class's literals behind a `(III)Ljava/lang/String;`
+decryptor whose third argument is a *seed slice* rather than a constant:
+
+```java
+int idx = (arg0 ^ arg2 ^ C) & M;        // M is normally 0xFFFF
+char[] c = table[idx].toCharArray();
+int sh = shuffle[c[0] & 255];           // 256 entry shuffle table
+int key = arg1 ^ arg2;
+// rolling XOR over c with the two key bytes, then cache[idx] = new String(c)
+```
+
+The seed is threaded through the code and reaches the call site as a slice of a
+method-local `long`. `SeedResolver` recovers it first: one fixed point over the
+call graph, following literal prologues, boxed `Object[]` parameters, plain
+long parameters and virtual overrides, and only accepting a value when every
+source agrees on it. When that succeeds the salt is exact and no search is
+needed.
+
+When the seed enters the jar from outside, it cannot be resolved. The index is
+still bounded by the table length, which turns the unknown seed into at most
+`table.length` candidates per site. Candidates are then scored on the *whole
+group* of sites that share one seed local, and a group is only rewritten when
+exactly one candidate decrypts every site in it to printable text. Ambiguity
+means "leave it alone and report it", never "pick the best looking one".
 
 ---
 
@@ -191,7 +239,12 @@ Main Java modules:
 | `Pipeline` | phase ordering, statistics, verification |
 | `ClassIO` | jar read/write, frame computation, instruction helpers |
 | `Crypto` | XOR, rolling XOR, DES, MUTF-8, split/score decryption |
+| `ConstEval` | folds obfuscated call-site argument expressions back to constants |
+| `SeedResolver` | whole-program propagation of ZKM's per-method seed |
+| `DeadArgs` | neutralises the ZKM arguments nothing reads any more |
+| `DeadArgs` | neutralises the ZKM arguments nothing reads any more |
 | `StringDecryptor` | string call-site resolution |
+| `StringRecovery` | salted `(III)` decryptor seed recovery and decryption |
 | `TableExtractor` | decrypt table extraction from `<clinit>` |
 | `IntRecovery` | `(IJ)I/J` value recovery |
 | `LookupRecovery` | integer lookup table recovery |
@@ -230,6 +283,11 @@ Or start the workflow manually from the Actions tab.
 
 - Exact member names require the ZKM changelog.
 - A `static final` constant inlined and deleted by ZKM is not always recoverable.
+- A seed that enters the jar from outside it (a public entry point called by
+  something else) cannot be resolved, so integer constants behind it stay
+  opaque. They are counted in `int_unresolved` instead of being silently left
+  behind, so a non-zero value is an honest signal that the jar is not fully
+  clean.
 - Only Zelix KlassMaster is targeted; other obfuscators are out of scope.
 
 ---

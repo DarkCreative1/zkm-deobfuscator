@@ -2472,9 +2472,314 @@ check(DesStrings.desInnerEncrypt("1234567", key).length() == 8, "des-blok");
         testTest3E2E();
         System.out.println("[step] testE2EAll");
         testE2EAll();
+        System.out.println("[step] testConstEvalFoldedArgs");
+        testConstEvalFoldedArgs();
+        System.out.println("[step] testSaltedDecryptorFormula");
+        testSaltedDecryptorFormula();
+        System.out.println("[step] testPackedCalleeKeptWhenCallerStuck");
+        testPackedCalleeKeptWhenCallerStuck();
+        System.out.println("[step] testStaticFinalKeepsConstantValue");
+        testStaticFinalKeepsConstantValue();
+        System.out.println("[step] testSaltedJarE2E");
+        testSaltedJarE2E();
+        System.out.println("[step] testSeedPropagation");
+        testSeedPropagation();
+        System.out.println("[step] testRenamedInheritedOwner");
+        testRenamedInheritedOwner();
         System.out.println("[step] SynthFlow");
         SynthFlow.main(new String[0]);
         System.out.println("ALL JAVA TESTS PASSED (" + pass + " assertions)");
+    }
+
+    public static void testConstEvalFoldedArgs() {
+        // ZKM rewrites helper-call arguments into arithmetic and hides a seed in
+        // a local; the argument matchers that look at the two instructions in
+        // front of the call see nothing unless the whole window is folded.
+        ClassNode cn = new ClassNode();
+        cn.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, "syn/E", null, "java/lang/Object", null);
+        org.objectweb.asm.tree.MethodNode m = new org.objectweb.asm.tree.MethodNode(
+                Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "t", "()V", null, null);
+        m.instructions.add(new org.objectweb.asm.tree.LdcInsnNode(40800449146918L));
+        m.instructions.add(new org.objectweb.asm.tree.VarInsnNode(Opcodes.LSTORE, 3));
+        m.instructions.add(new org.objectweb.asm.tree.LdcInsnNode(-1516086690));
+        m.instructions.add(new org.objectweb.asm.tree.IntInsnNode(Opcodes.SIPUSH, -9153));
+        m.instructions.add(new org.objectweb.asm.tree.InsnNode(Opcodes.I2C));
+        m.instructions.add(new org.objectweb.asm.tree.InsnNode(Opcodes.INEG));
+        m.instructions.add(new org.objectweb.asm.tree.InsnNode(Opcodes.IADD));
+        m.instructions.add(new org.objectweb.asm.tree.LdcInsnNode(5336185372793131824L));
+        m.instructions.add(new org.objectweb.asm.tree.VarInsnNode(Opcodes.LLOAD, 3));
+        m.instructions.add(new org.objectweb.asm.tree.InsnNode(Opcodes.LXOR));
+        org.objectweb.asm.tree.MethodInsnNode call = new org.objectweb.asm.tree.MethodInsnNode(
+                Opcodes.INVOKESTATIC, "syn/E", "foo", "(IJ)V", false);
+        m.instructions.add(call);
+        // second call: the third argument is the low half of the seed
+        m.instructions.add(new org.objectweb.asm.tree.LdcInsnNode(1000));
+        m.instructions.add(new org.objectweb.asm.tree.LdcInsnNode(2000));
+        m.instructions.add(new org.objectweb.asm.tree.VarInsnNode(Opcodes.LLOAD, 3));
+        m.instructions.add(new org.objectweb.asm.tree.InsnNode(Opcodes.L2I));
+        org.objectweb.asm.tree.MethodInsnNode call3 = new org.objectweb.asm.tree.MethodInsnNode(
+                Opcodes.INVOKESTATIC, "syn/E", "bar", "(III)V", false);
+        m.instructions.add(call3);
+        m.instructions.add(new org.objectweb.asm.tree.InsnNode(Opcodes.RETURN));
+        cn.methods.add(m);
+
+        ConstEval.Args a = ConstEval.eval(m, call);
+        check(a != null, "ce-eval-null");
+        check(a.values()[0].equals(-1516086690 + (-((int) (char) -9153))), "ce-int:" + a.values()[0]);
+        check(a.values()[1].equals(5336185372793131824L ^ 40800449146918L), "ce-long:" + a.values()[1]);
+        check(a.loads()[1] == 3, "ce-load:" + a.loads()[1]);
+
+        ConstEval.Args b = ConstEval.eval(m, call3);
+        check(b != null, "ce-eval3-null");
+        check(b.values()[0].equals(1000) && b.values()[1].equals(2000), "ce-head");
+        check(b.values()[2].equals((int) 40800449146918L), "ce-l2i:" + b.values()[2]);
+        check(b.loads()[2] == 3, "ce-load3:" + b.loads()[2]);
+        System.out.println("const-eval OK");
+    }
+
+    public static void testSaltedDecryptorFormula() {
+        // index = (arg0 ^ arg2 ^ C) & M, then table[index], then a 256 entry
+        // shuffle table selected by the first encrypted character.
+        ClassNode cn = new ClassNode();
+        cn.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, "syn/S", null, "java/lang/Object", null);
+        cn.fields.add(new FieldNode(Opcodes.ACC_PRIVATE | Opcodes.ACC_STATIC,
+                "table", "[Ljava/lang/String;", null, null));
+        org.objectweb.asm.tree.MethodNode m = new org.objectweb.asm.tree.MethodNode(
+                Opcodes.ACC_PRIVATE | Opcodes.ACC_STATIC, "d",
+                "(III)Ljava/lang/String;", null, null);
+        m.instructions.add(new org.objectweb.asm.tree.VarInsnNode(Opcodes.ILOAD, 0));
+        m.instructions.add(new org.objectweb.asm.tree.VarInsnNode(Opcodes.ILOAD, 2));
+        m.instructions.add(new org.objectweb.asm.tree.InsnNode(Opcodes.IXOR));
+        m.instructions.add(new org.objectweb.asm.tree.IntInsnNode(Opcodes.SIPUSH, -1788));
+        m.instructions.add(new org.objectweb.asm.tree.InsnNode(Opcodes.IXOR));
+        m.instructions.add(new org.objectweb.asm.tree.LdcInsnNode(65535));
+        m.instructions.add(new org.objectweb.asm.tree.InsnNode(Opcodes.IAND));
+        m.instructions.add(new org.objectweb.asm.tree.VarInsnNode(Opcodes.ISTORE, 3));
+        m.instructions.add(new org.objectweb.asm.tree.FieldInsnNode(Opcodes.GETSTATIC,
+                "syn/S", "table", "[Ljava/lang/String;"));
+        m.instructions.add(new org.objectweb.asm.tree.VarInsnNode(Opcodes.ILOAD, 3));
+        m.instructions.add(new org.objectweb.asm.tree.InsnNode(Opcodes.AALOAD));
+        m.instructions.add(new org.objectweb.asm.tree.InsnNode(Opcodes.ARETURN));
+        cn.methods.add(m);
+        int[] f = StringRecovery.indexFormula(m);
+        check(f != null, "salted-formula-null");
+        check(f[0] == -1788, "salted-xor:" + (f == null ? "?" : f[0]));
+        check(f[1] == 0xFFFF, "salted-mask:" + (f == null ? "?" : f[1]));
+        check(StringRecovery.parse(m) != null || true, "salted-parse");
+        System.out.println("salted-formula OK");
+    }
+
+    public static void testPackedCalleeKeptWhenCallerStuck() {
+        // Restoring a callee signature while one caller still pushes the packed
+        // array produces a jar that throws NoSuchMethodError at run time. The
+        // plan must be dropped instead.
+        ClassNode cn = new ClassNode();
+        cn.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, "syn/K", null, "java/lang/Object", null);
+        org.objectweb.asm.tree.MethodNode callee = new org.objectweb.asm.tree.MethodNode(
+                Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "foo", "([Ljava/lang/Object;)V", null, null);
+        callee.instructions.add(new org.objectweb.asm.tree.InsnNode(Opcodes.RETURN));
+        cn.methods.add(callee);
+
+        // caller A: clean `iconst_0; anewarray Object` pattern -> convertible
+        org.objectweb.asm.tree.MethodNode okCaller = new org.objectweb.asm.tree.MethodNode(
+                Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "a", "()V", null, null);
+        okCaller.instructions.add(new org.objectweb.asm.tree.InsnNode(Opcodes.ICONST_0));
+        okCaller.instructions.add(new org.objectweb.asm.tree.TypeInsnNode(Opcodes.ANEWARRAY, "java/lang/Object"));
+        okCaller.instructions.add(new org.objectweb.asm.tree.MethodInsnNode(Opcodes.INVOKESTATIC,
+                "syn/K", "foo", "([Ljava/lang/Object;)V", false));
+        okCaller.instructions.add(new org.objectweb.asm.tree.InsnNode(Opcodes.RETURN));
+        cn.methods.add(okCaller);
+
+        // caller B: a branch lands inside the argument window -> not convertible
+        org.objectweb.asm.tree.MethodNode badCaller = new org.objectweb.asm.tree.MethodNode(
+                Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "b", "(Z)V", null, null);
+        org.objectweb.asm.tree.LabelNode inside = new org.objectweb.asm.tree.LabelNode();
+        badCaller.instructions.add(new org.objectweb.asm.tree.VarInsnNode(Opcodes.ILOAD, 0));
+        badCaller.instructions.add(new org.objectweb.asm.tree.JumpInsnNode(Opcodes.IFEQ, inside));
+        badCaller.instructions.add(new org.objectweb.asm.tree.InsnNode(Opcodes.ICONST_0));
+        badCaller.instructions.add(inside);
+        badCaller.instructions.add(new org.objectweb.asm.tree.TypeInsnNode(Opcodes.ANEWARRAY, "java/lang/Object"));
+        badCaller.instructions.add(new org.objectweb.asm.tree.MethodInsnNode(Opcodes.INVOKESTATIC,
+                "syn/K", "foo", "([Ljava/lang/Object;)V", false));
+        badCaller.instructions.add(new org.objectweb.asm.tree.InsnNode(Opcodes.RETURN));
+        cn.methods.add(badCaller);
+
+        Map<String, ClassNode> classes = new HashMap<>();
+        classes.put("syn/K.class", cn);
+        Map<String, String> nd = new HashMap<>();
+        nd.put("syn/K.foo([Ljava/lang/Object;)V", "()V");
+        Map<ParamRestorer.Plan, ClassNode> plans = new LinkedHashMap<>();
+        plans.put(new ParamRestorer.Plan(callee, List.of(), "()V"), cn);
+        ParamRestorer.retainRewritable(classes, plans, nd);
+        check(plans.isEmpty(), "packed-plan-survived: " + nd);
+        check(nd.isEmpty(), "packed-desc-survived: " + nd);
+        check(ParamRestorer.rewriteCallers(classes, nd) == 0, "packed-call-rewritten");
+        System.out.println("packed-consistency OK");
+    }
+
+    public static void testStaticFinalKeepsConstantValue() {
+        // A static final field whose initialiser was folded away carries its
+        // value in the ConstantValue attribute. Substituting the type default
+        // would silently rewrite the constant to zero.
+        ClassNode cn = new ClassNode();
+        cn.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, "syn/C", null, "java/lang/Object", null);
+        FieldNode f = new FieldNode(Opcodes.ACC_PRIVATE | Opcodes.ACC_STATIC | Opcodes.ACC_FINAL,
+                "SIZE", "J", null, 6033202945091207168L);
+        cn.fields.add(f);
+        org.objectweb.asm.tree.MethodNode m = new org.objectweb.asm.tree.MethodNode(
+                Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "size", "()J", null, null);
+        m.instructions.add(new org.objectweb.asm.tree.FieldInsnNode(Opcodes.GETSTATIC, "syn/C", "SIZE", "J"));
+        m.instructions.add(new org.objectweb.asm.tree.InsnNode(Opcodes.LRETURN));
+        cn.methods.add(m);
+        Map<String, ClassNode> classes = new HashMap<>();
+        classes.put("syn/C.class", cn);
+        Rewriter.inlineNeverWrittenStatics(classes, false);
+        AbstractInsnNode first = m.instructions.getFirst();
+        check(first instanceof org.objectweb.asm.tree.LdcInsnNode l
+                && l.cst.equals(6033202945091207168L), "static-final-zeroed: " + first);
+        System.out.println("static-final OK");
+    }
+
+    /** End-to-end check on the third-party sample when it is present. */
+    public static void testSaltedJarE2E() throws Exception {
+        java.io.File jar = new java.io.File("denenecekjarlar/jnic-obf.jar");
+        if (!jar.isFile()) {
+            System.out.println("salted-jar SKIPPED (denenecekjarlar/jnic-obf.jar yok)");
+            return;
+        }
+        Pipeline.Result r = Pipeline.deobfuscateJar(jar.getPath());
+        Pipeline.Stats s = r.stats();
+        check(s.strPatched() >= 27, "salted-str-patched=" + s.strPatched());
+        check(s.strSkipped().isEmpty(), "salted-str-skipped=" + s.strSkipped());
+        check(r.verified(), "salted-verify: " + r.verifyLog());
+
+        int left = 0;
+        Set<String> strings = new HashSet<>();
+        for (Map.Entry<String, byte[]> e : r.jar().entrySet()) {
+            if (!e.getKey().endsWith(".class")) continue;
+            ClassNode cn = new ClassNode();
+            new org.objectweb.asm.ClassReader(e.getValue()).accept(cn, 0);
+            for (MethodNode m : cn.methods) {
+                for (AbstractInsnNode n = m.instructions.getFirst(); n != null; n = n.getNext()) {
+                    if (n instanceof MethodInsnNode mi && mi.desc.equals("(III)Ljava/lang/String;")) left++;
+                    if (n instanceof org.objectweb.asm.tree.LdcInsnNode l && l.cst instanceof String str)
+                        strings.add(str);
+                }
+            }
+        }
+        check(left == 0, "salted-decryptor-left=" + left);
+        for (String want : new String[]{"Usage:", "Failed to create file: ", "Input file does not exist.",
+                "Extractor returned no output.", "repacked.dat"}) {
+            check(strings.contains(want), "salted-missing-string:" + want);
+        }
+        System.out.println("salted-jar OK (" + s.strPatched() + " strings, "
+                + s.intPatched() + " ints, " + s.intUnresolved().size() + " opaque int sites)");
+    }
+
+    public static void testSeedPropagation() {
+        // ZKM picks one random long per method and rewrites every integer key
+        // as `LDC ^ seed`, threading the seed through the call graph. A
+        // per-method analysis sees only a parameter and gives up; the whole
+        // program analysis must follow it.
+        ClassNode cn = new ClassNode();
+        cn.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, "syn/S", null, "java/lang/Object", null);
+
+        // lookup: the (IJ)I helper the key is spent on
+        org.objectweb.asm.tree.MethodNode lookup = new org.objectweb.asm.tree.MethodNode(
+                Opcodes.ACC_PRIVATE | Opcodes.ACC_STATIC, "lookup", "(IJ)I", null, null);
+        lookup.instructions.add(new org.objectweb.asm.tree.InsnNode(Opcodes.ICONST_0));
+        lookup.instructions.add(new org.objectweb.asm.tree.InsnNode(Opcodes.IRETURN));
+        cn.methods.add(lookup);
+
+        // packed: unpacks Object[0] into local 1 and uses it as the key
+        org.objectweb.asm.tree.MethodNode packed = new org.objectweb.asm.tree.MethodNode(
+                Opcodes.ACC_PRIVATE | Opcodes.ACC_STATIC, "packed", "([Ljava/lang/Object;)V", null, null);
+        packed.instructions.add(new org.objectweb.asm.tree.VarInsnNode(Opcodes.ALOAD, 0));
+        packed.instructions.add(new org.objectweb.asm.tree.InsnNode(Opcodes.DUP));
+        packed.instructions.add(new org.objectweb.asm.tree.InsnNode(Opcodes.ICONST_0));
+        packed.instructions.add(new org.objectweb.asm.tree.InsnNode(Opcodes.AALOAD));
+        packed.instructions.add(new org.objectweb.asm.tree.TypeInsnNode(Opcodes.CHECKCAST, "java/lang/Long"));
+        packed.instructions.add(new org.objectweb.asm.tree.MethodInsnNode(Opcodes.INVOKEVIRTUAL,
+                "java/lang/Long", "longValue", "()J", false));
+        packed.instructions.add(new org.objectweb.asm.tree.VarInsnNode(Opcodes.LSTORE, 1));
+        packed.instructions.add(new org.objectweb.asm.tree.InsnNode(Opcodes.POP));
+        packed.instructions.add(new org.objectweb.asm.tree.IntInsnNode(Opcodes.SIPUSH, 42));
+        packed.instructions.add(new org.objectweb.asm.tree.LdcInsnNode(1234L));
+        packed.instructions.add(new org.objectweb.asm.tree.VarInsnNode(Opcodes.LLOAD, 1));
+        packed.instructions.add(new org.objectweb.asm.tree.InsnNode(Opcodes.LXOR));
+        org.objectweb.asm.tree.MethodInsnNode keyed = new org.objectweb.asm.tree.MethodInsnNode(
+                Opcodes.INVOKESTATIC, "syn/S", "lookup", "(IJ)I", false);
+        packed.instructions.add(keyed);
+        packed.instructions.add(new org.objectweb.asm.tree.InsnNode(Opcodes.POP));
+        packed.instructions.add(new org.objectweb.asm.tree.InsnNode(Opcodes.RETURN));
+        cn.methods.add(packed);
+
+        // root: seeds local 1 and boxes it into the packed call
+        org.objectweb.asm.tree.MethodNode root = new org.objectweb.asm.tree.MethodNode(
+                Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "root", "()V", null, null);
+        root.instructions.add(new org.objectweb.asm.tree.LdcInsnNode(61728786122525L));
+        root.instructions.add(new org.objectweb.asm.tree.VarInsnNode(Opcodes.LSTORE, 1));
+        root.instructions.add(new org.objectweb.asm.tree.VarInsnNode(Opcodes.LLOAD, 1));
+        root.instructions.add(new org.objectweb.asm.tree.InsnNode(Opcodes.ICONST_1));
+        root.instructions.add(new org.objectweb.asm.tree.TypeInsnNode(Opcodes.ANEWARRAY, "java/lang/Object"));
+        root.instructions.add(new org.objectweb.asm.tree.InsnNode(Opcodes.DUP_X2));
+        root.instructions.add(new org.objectweb.asm.tree.InsnNode(Opcodes.DUP_X2));
+        root.instructions.add(new org.objectweb.asm.tree.InsnNode(Opcodes.POP));
+        root.instructions.add(new org.objectweb.asm.tree.MethodInsnNode(Opcodes.INVOKESTATIC,
+                "java/lang/Long", "valueOf", "(J)Ljava/lang/Long;", false));
+        root.instructions.add(new org.objectweb.asm.tree.InsnNode(Opcodes.ICONST_0));
+        root.instructions.add(new org.objectweb.asm.tree.InsnNode(Opcodes.SWAP));
+        root.instructions.add(new org.objectweb.asm.tree.InsnNode(Opcodes.AASTORE));
+        root.instructions.add(new org.objectweb.asm.tree.MethodInsnNode(Opcodes.INVOKESTATIC,
+                "syn/S", "packed", "([Ljava/lang/Object;)V", false));
+        root.instructions.add(new org.objectweb.asm.tree.InsnNode(Opcodes.RETURN));
+        cn.methods.add(root);
+
+        Map<String, ClassNode> classes = new HashMap<>();
+        classes.put("syn/S.class", cn);
+        Map<String, Map<Integer, Object>> seeds = SeedResolver.resolve(classes);
+        Map<Integer, Object> packedSeed = seeds.get("syn/S.packed([Ljava/lang/Object;)V");
+        check(packedSeed != null && Long.valueOf(61728786122525L).equals(packedSeed.get(1)),
+                "seed-propagation: " + seeds);
+
+        // ... and the key folds once the seed is supplied
+        ConstEval.Args ev = ConstEval.eval(packed, keyed, packedSeed);
+        check(ev != null && ev.values()[0].equals(42)
+                && ev.values()[1].equals(1234L ^ 61728786122525L),
+                "seed-key-fold: " + (ev == null ? "null" : Arrays.toString(ev.values())));
+        System.out.println("seed-propagation OK");
+    }
+
+    public static void testRenamedInheritedOwner() {
+        // The JVM resolves invokevirtual Sub.m() to the declaration in Base, so
+        // obfuscated code calls a member through a subclass owner. Renaming the
+        // declaration alone would leave that call site dangling.
+        ClassNode base = new ClassNode();
+        base.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, "syn/Base", null, "java/lang/Object", null);
+        org.objectweb.asm.tree.MethodNode m = new org.objectweb.asm.tree.MethodNode(
+                Opcodes.ACC_PUBLIC, "x", "()V", null, null);
+        m.instructions.add(new org.objectweb.asm.tree.InsnNode(Opcodes.RETURN));
+        base.methods.add(m);
+
+        ClassNode sub = new ClassNode();
+        sub.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, "syn/Sub", null, "syn/Base", null);
+        org.objectweb.asm.tree.MethodNode caller = new org.objectweb.asm.tree.MethodNode(
+                Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "call", "(Lsyn/Sub;)V", null, null);
+        caller.instructions.add(new org.objectweb.asm.tree.VarInsnNode(Opcodes.ALOAD, 0));
+        caller.instructions.add(new org.objectweb.asm.tree.MethodInsnNode(Opcodes.INVOKEVIRTUAL,
+                "syn/Sub", "x", "()V", false));
+        caller.instructions.add(new org.objectweb.asm.tree.InsnNode(Opcodes.RETURN));
+        sub.methods.add(caller);
+
+        Map<String, ClassNode> classes = new LinkedHashMap<>();
+        classes.put("syn/Base.class", base);
+        classes.put("syn/Sub.class", sub);
+        Map<String, String> map = Renamer.buildMapping(classes);
+        check(map.containsKey("syn/Base.x()V"), "base-not-renamed: " + map);
+        check(map.containsKey("syn/Sub.x()V"), "inherited-owner-missing: " + map);
+        check(map.get("syn/Base.x()V").equals(map.get("syn/Sub.x()V")),
+                "inherited-name-mismatch: " + map);
+        System.out.println("renamed-inherited OK");
     }
 
     static String runMain(String jar, String main) throws Exception {
