@@ -10,111 +10,100 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
-    name: Build and verify (JDK ${{ matrix.java }})
-    runs-on: ubuntu-latest
+    name: Build and test (${{ matrix.os }}, JDK ${{ matrix.java }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
+        os: [ubuntu-latest, windows-latest]
         java: ['17', '21']
 
     steps:
-      - uses: actions/checkout@v4
+      - name: Check out
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Set up JDK ${{ matrix.java }}
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
         with:
           distribution: temurin
           java-version: ${{ matrix.java }}
+          cache: gradle
 
-      - name: Cache Gradle
-        uses: actions/cache@v4
+      - name: Verify vendored dependency checksums
+        shell: bash
+        run: sha256sum -c lib/SHA256SUMS
+
+      - name: Build, test, and verify
+        shell: bash
+        # Coverage runs on one leg only; every leg runs the full suite,
+        # the fat-jar smoke test and the SBOM generation.
+        run: >-
+          ./gradlew build fatJar smokeTestFatJar sbom --no-daemon
+          ${{ matrix.os == 'ubuntu-latest' && matrix.java == '21' && '-Pcoverage' || '' }}
+
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
+          name: reports-${{ matrix.os }}-jdk${{ matrix.java }}
           path: |
-            ~/.gradle/caches
-            ~/.gradle/wrapper
-          key: gradle-${{ runner.os }}-${{ hashFiles('**/*.gradle') }}
-          restore-keys: gradle-${{ runner.os }}-
+            build/test-results/test/
+            build/reports/tests/test/
+            build/reports/jacoco/
+            build/reports/sbom.spdx.json
+          if-no-files-found: warn
+          retention-days: 14
 
-      - name: Compile
-        run: ./gradlew compileJava compileTestJava --no-daemon
-
-      - name: Java assertion suite
-        run: |
-          set +e
-          java -Xmx3g -cp "build/classes/java/main:build/classes/java/test:lib/asm-9.8.jar:lib/asm-tree-9.8.jar:lib/asm-commons-9.8.jar" \
-               com.zkmdeobf.AllTests > /tmp/java-tests.log 2>&1
-          rc=$?
-          tail -3 /tmp/java-tests.log
-          if [ "$rc" -ne 0 ]; then
-            echo ""
-            echo "FAILURE-DETAIL:"
-            tail -c 1200 /tmp/java-tests.log | tr '\n' '~' | sed 's/~/ | /g'
-            echo ""
-          fi
-          exit $rc
-
-      - name: Independent corpus verification
-        if: always()
-        run: |
-          ./gradlew corpusTest --no-daemon > /tmp/verify.log 2>&1 \
-            || { echo "===== verify.log (tail) ====="; tail -40 /tmp/verify.log; exit 1; }
-          tail -10 /tmp/verify.log
-
-      - name: Corpus inventory
-        if: always()
-        run: |
-          {
-            echo "### bundled corpus"
-            echo "| set | classes |"
-            echo "| --- | --- |"
-            for j in corpus/jars/*/obf.jar; do
-              n=$(unzip -l "$j" | grep -c '\.class$')
-              echo "| $(dirname "$j" | xargs basename) | $n |"
-            done
-          } >> "$GITHUB_STEP_SUMMARY"
-
-  third-party-jars:
-    name: Real-world jar smoke test
+  third-party-smoke:
+    name: Third-party jar smoke test (static analysis only)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     needs: build
 
     steps:
-      - uses: actions/checkout@v4
+      - name: Check out
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
         with:
           distribution: temurin
           java-version: '17'
+          cache: gradle
 
       - name: Compile
         run: ./gradlew compileJava --no-daemon
 
-      - name: Download a third-party jar
+      - name: Download a pinned third-party jar
         run: |
+          set -euo pipefail
           mkdir -p /tmp/thirdparty
           curl -fsSL -o /tmp/thirdparty/commons-io.jar \
             https://repo1.maven.org/maven2/commons-io/commons-io/2.15.1/commons-io-2.15.1.jar
-          ls -l /tmp/thirdparty/commons-io.jar
+          echo "a58af12ee1b68cfd2ebb0c27caef164f084381a00ec81a48cc275fd7ea54e154  /tmp/thirdparty/commons-io.jar" \
+            | sha256sum -c -
 
-      - name: Deobfuscate
+      - name: Deobfuscate (static; no input code is executed)
         run: |
-          set +e
+          set -euo pipefail
           java -Xmx3g -cp "build/classes/java/main:lib/asm-9.8.jar:lib/asm-tree-9.8.jar:lib/asm-commons-9.8.jar" \
                com.zkmdeobf.Main /tmp/thirdparty/commons-io.jar -o /tmp/thirdparty/out.jar \
-               > /tmp/deob.log 2>&1
-          rc=$?
-          if [ "$rc" -ne 0 ]; then
-            echo "===== deob.log ====="
-            cat /tmp/deob.log
-            exit "$rc"
-          fi
+               > /tmp/deob.log 2>&1 || { echo "===== deob.log ====="; cat /tmp/deob.log; exit 1; }
           cat /tmp/deob.log
+          # The safe default must hold: no dynamic-recovery warning, and the
+          # run must not have opted in to executing input code.
+          ! grep -q 'WARNING: --dyn' /tmp/deob.log
 
       - name: Assert the output is valid
         run: |
+          set -euo pipefail
           grep -q '^verify: OK' /tmp/deob.log \
             || { echo "expected 'verify: OK' in the deobfuscator output"; exit 1; }
           test -s /tmp/thirdparty/out.jar \

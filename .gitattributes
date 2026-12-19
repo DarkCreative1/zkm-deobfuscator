@@ -1,0 +1,19 @@
+# Line-ending and binary policy.
+# The repository blob stores LF; these rules keep critical files correct on
+# every operating system regardless of core.autocrlf.
+
+# Shell scripts must stay LF or they break on Linux/macOS.
+gradlew text eol=lf
+*.sh text eol=lf
+
+# Checksum manifests are parsed by sha256sum -c, which treats CR as part of
+# the filename.
+lib/SHA256SUMS text eol=lf
+
+# Windows batch files keep CRLF.
+*.bat text eol=crlf
+
+# Binary fixtures must never be line-ending converted.
+*.jar binary
+*.zkm binary
+*.ser binary

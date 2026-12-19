@@ -21,10 +21,10 @@ public final class Rewriter {
         if (!hasJsrRet(m)) return false;
         try {
             MethodNode out = new MethodNode(m.access, m.name, m.desc, m.signature,
-                    (String[]) (m.exceptions == null ? null : m.exceptions.toArray(new String[0])));
+                    m.exceptions == null ? null : m.exceptions.toArray(new String[0]));
             m.accept(new org.objectweb.asm.commons.JSRInlinerAdapter(out,
                     m.access, m.name, m.desc, m.signature,
-                    (String[]) (m.exceptions == null ? null : m.exceptions.toArray(new String[0]))));
+                    m.exceptions == null ? null : m.exceptions.toArray(new String[0])));
             m.instructions = out.instructions;
             m.tryCatchBlocks = out.tryCatchBlocks;
             m.localVariables = out.localVariables;
@@ -562,7 +562,31 @@ public final class Rewriter {
 
     public static AbstractInsnNode findProducerWords(MethodNode m, List<AbstractInsnNode> ins,
                                                      int consumeIdx, int words) {
-        Set<LabelNode> blocking = blockingLabels(m);
+        return findProducerWords(m, ins, consumeIdx, words, false);
+    }
+
+    /**
+     * With {@code allowTryBounds} the walk steps over try-bound labels that
+     * are not jump targets: a try range cannot open between a value's push
+     * and its consumer (the handler would receive the value underneath the
+     * exception), so such labels say nothing about the operand stack.
+     */
+    public static AbstractInsnNode findProducerWords(MethodNode m, List<AbstractInsnNode> ins,
+                                                     int consumeIdx, int words,
+                                                     boolean allowTryBounds) {
+        return findProducerWords(m, ins, consumeIdx, words, allowTryBounds
+                ? ClassIO.jumpTargets(m) : blockingLabels(m));
+    }
+
+    /** Same walk with an explicit blocking set. */
+    public static AbstractInsnNode findProducerWords(MethodNode m, List<AbstractInsnNode> ins,
+                                                     int consumeIdx, int words,
+                                                     Set<LabelNode> blocking) {
+        return findProducerWordsBlocking(m, ins, consumeIdx, words, blocking);
+    }
+
+    private static AbstractInsnNode findProducerWordsBlocking(MethodNode m,
+            List<AbstractInsnNode> ins, int consumeIdx, int words, Set<LabelNode> blocking) {
         int o = 0;
         int need = words;
         for (int j = consumeIdx - 1; j >= 0; j--) {
@@ -571,7 +595,9 @@ public final class Rewriter {
             // Same IINC barrier as findProducer: never walk past a local mutation.
             if (n instanceof IincInsnNode) return null;
             if (n instanceof LabelNode) {
-                if (blocking.contains(n)) return null;
+                if (blocking.contains(n)) {
+                    return null;
+                }
                 continue;
             }
             if (n instanceof JumpInsnNode
@@ -582,7 +608,9 @@ public final class Rewriter {
             if (op == Opcodes.ATHROW || op == Opcodes.RET || op == Opcodes.JSR
                     || (op >= Opcodes.IRETURN && op <= Opcodes.RETURN)) return null;
             int[] s = stackSizes(n);
-            if (s == null) return null;
+            if (s == null) {
+                return null;
+            }
             int p = s[0], q = s[1];
             if (o < q) {
                 if (o != 0) return null;
@@ -841,7 +869,99 @@ public final class Rewriter {
                 break;
             }
         }
+        n += removeDeadStoreChains(cn, m);
         return n;
+    }
+
+    /**
+     * Phase 2 of dead-store removal: ZKM dead-stores whole computed chains,
+     * {@code lload x; dup2; ldc2_w; lxor; lstore y; dup2; ldc2_w; lxor;
+     * lstore z; pop2}, where none of the stored slots is ever read. The value
+     * reaches each store through dup copies, so the single-producer walk in
+     * phase 1 cannot see the unit. Simulate the operand stack forward from
+     * the chain's root value and delete the whole balanced window when every
+     * store inside targets an unread slot, no instruction inside can throw,
+     * and no control flow enters the middle of the window.
+     */
+    private static int removeDeadStoreChains(ClassNode cn, MethodNode m) {
+        List<AbstractInsnNode> ins = ClassIO.list(m);
+        Set<Integer> stored = new HashSet<>(), read = new HashSet<>();
+        for (AbstractInsnNode x : ins) {
+            if (x instanceof VarInsnNode v) {
+                if (isStore(x.getOpcode())) stored.add(v.var);
+                else if (isLoad(x.getOpcode())) read.add(v.var);
+            } else if (x instanceof IincInsnNode ii) read.add(ii.var);
+        }
+        stored.removeAll(read);
+        if (stored.isEmpty()) return 0;
+
+        int n = 0;
+        boolean changed = true;
+        int iter = 0;
+        while (changed && iter++ < 10) {
+            changed = false;
+            ins = ClassIO.list(m);
+            for (int i = 0; i < ins.size(); i++) {
+                AbstractInsnNode root = ins.get(i);
+                if (!(root instanceof VarInsnNode) && !(root instanceof LdcInsnNode)
+                        && !isConstPush(root)) continue;
+                int[] rs = stackSizes(root);
+                if (rs == null || rs[1] == 0) continue;
+                int d = rs[1];
+                int end = -1;
+                boolean ok = true;
+                for (int j = i + 1; j < ins.size() && j <= i + 60; j++) {
+                    AbstractInsnNode x = ins.get(j);
+                    if (x instanceof LineNumberNode || x instanceof FrameNode) continue;
+                    if (x instanceof LabelNode || x instanceof IincInsnNode) { ok = false; break; }
+                    if (!pureOp(x.getOpcode())) { ok = false; break; }
+                    int[] s = stackSizes(x);
+                    if (s == null || s[0] > d) { ok = false; break; }
+                    d += s[1] - s[0];
+                    if (d == 0) { end = j; break; }
+                }
+                if (!ok || end < 0) continue;
+                boolean hasDeadStore = true;
+                for (int j = i + 1; j <= end; j++) {
+                    AbstractInsnNode x = ins.get(j);
+                    if (x instanceof VarInsnNode v && isStore(x.getOpcode())
+                            && !stored.contains(v.var)) { hasDeadStore = false; break; }
+                }
+                if (!hasDeadStore) continue;
+                for (int j = i; j <= end; j++) m.instructions.remove(ins.get(j));
+                n += end - i + 1;
+                changed = true;
+                break;
+            }
+        }
+        return n;
+    }
+
+    /** Opcodes that cannot throw and cannot observe the outside world. */
+    private static boolean pureOp(int op) {
+        switch (op) {
+            case Opcodes.NOP, Opcodes.ACONST_NULL,
+                 Opcodes.LCONST_0, Opcodes.LCONST_1, Opcodes.DCONST_0, Opcodes.DCONST_1,
+                 Opcodes.POP, Opcodes.POP2, Opcodes.SWAP,
+                 Opcodes.DUP, Opcodes.DUP_X1, Opcodes.DUP_X2,
+                 Opcodes.DUP2, Opcodes.DUP2_X1, Opcodes.DUP2_X2,
+                 Opcodes.IADD, Opcodes.ISUB, Opcodes.IMUL,
+                 Opcodes.IAND, Opcodes.IOR, Opcodes.IXOR,
+                 Opcodes.ISHL, Opcodes.ISHR, Opcodes.IUSHR, Opcodes.INEG,
+                 Opcodes.LADD, Opcodes.LSUB, Opcodes.LMUL,
+                 Opcodes.LAND, Opcodes.LOR, Opcodes.LXOR,
+                 Opcodes.LSHL, Opcodes.LSHR, Opcodes.LUSHR, Opcodes.LNEG,
+                 Opcodes.FADD, Opcodes.FSUB, Opcodes.FMUL, Opcodes.FNEG,
+                 Opcodes.DADD, Opcodes.DSUB, Opcodes.DMUL, Opcodes.DNEG,
+                 Opcodes.LCMP, Opcodes.FCMPL, Opcodes.FCMPG, Opcodes.DCMPL, Opcodes.DCMPG,
+                 Opcodes.I2L, Opcodes.I2F, Opcodes.I2D, Opcodes.I2B, Opcodes.I2C, Opcodes.I2S,
+                 Opcodes.L2I, Opcodes.L2F, Opcodes.L2D, Opcodes.F2I, Opcodes.F2L, Opcodes.F2D,
+                 Opcodes.D2I, Opcodes.D2L, Opcodes.D2F,
+                 Opcodes.ILOAD, Opcodes.LLOAD, Opcodes.FLOAD, Opcodes.DLOAD, Opcodes.ALOAD:
+                return true;
+            default:
+                return false;
+        }
     }
 
     private static boolean removableProducer(ClassNode cn, AbstractInsnNode prod) {

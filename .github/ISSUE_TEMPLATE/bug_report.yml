@@ -1,0 +1,75 @@
+name: Bug report
+description: Report a reproducible problem with the tool
+title: "[Bug]: "
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a problem. Please fill in what you can; remove sections that do not apply.
+  - type: input
+    id: version
+    attributes:
+      label: Tool version
+      description: "Output of java -jar zkm-deobfuscator.jar --version (or the commit you built from)"
+      placeholder: "v1.0.3"
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: "OS and JDK, e.g. 'Windows 11, Temurin 21.0.5' or 'Ubuntu 24.04, Temurin 17'"
+      placeholder: "Windows 11, Temurin 21"
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: "Exact commands, in order. Redact anything confidential."
+      placeholder: |
+        java -jar zkm-deobfuscator.jar input.jar -o output.jar --map changelog.txt
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: "Include the full console output (counters, verify line, exit code) and any stack trace."
+    validations:
+      required: true
+  - type: dropdown
+    id: input-kind
+    attributes:
+      label: What kind of input jar triggers this?
+      options:
+        - Bundled corpus jar (corpus/)
+        - My own ZKM-protected jar
+        - Third-party jar I have rights to analyze
+        - Synthetic / hand-built jar
+        - Not sure
+    validations:
+      required: true
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Pre-flight checks
+      options:
+        - label: I ran with the default (static) settings first
+          required: false
+        - label: I can share a minimal reproduction (or a synthetic fixture that triggers it)
+          required: false
+        - label: I searched existing issues for this problem
+          required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Anything else
+      description: "ZKM version if known, whether --dyn/--run were used, logs, related issues."

@@ -1,0 +1,22 @@
+version: 2
+updates:
+  # GitHub Actions used by the workflows (pinned by commit SHA; Dependabot
+  # opens PRs that bump the pin and the version comment together).
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    labels:
+      - dependencies
+      - ci
+
+  # Gradle plugins and any future Maven dependencies. Note: the ASM and JUnit
+  # jars under lib/ are vendored deliberately (offline builds) and are updated
+  # manually per lib/README.md, so Dependabot does not track them.
+  - package-ecosystem: gradle
+    directory: /
+    schedule:
+      interval: weekly
+    labels:
+      - dependencies
+      - build

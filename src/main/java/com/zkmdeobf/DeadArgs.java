@@ -119,7 +119,9 @@ public final class DeadArgs {
         AbstractInsnNode first = bounds[0], last = bounds[1];
         if (first.getOpcode() < 0 || last.getOpcode() < 0) return false;
         // Already a single constant: the neutralisation has been applied, so
-        // counting it again would make the cascade look like progress.
+        // counting it again would make the cascade look like progress. The
+        // constant is kept — it is the original program's own (dead) value,
+        // and the corpus requires that faithfulness.
         if (first == last && isConstPush(first)) return false;
 
         Set<LabelNode> blocked = new HashSet<>(ClassIO.jumpTargets(m));

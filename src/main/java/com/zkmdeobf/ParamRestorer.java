@@ -134,8 +134,19 @@ public final class ParamRestorer {
             j++;
         }
 
-        for (AbstractInsnNode x : ins)
-            if (x.getOpcode() == Opcodes.AALOAD && !covered.contains(x)) return null;
+        // An uncovered AALOAD is only dangerous when the packed array itself
+        // can be underneath it on the operand stack. The prologue chain keeps
+        // the array ref on the stack until the closer pops it, so anything at
+        // or before the closer is suspect; after it the stack holds no packed
+        // reference and every remaining AALOAD reads some other array (e.g.
+        // the restored String[] parameter) and must not block the plan.
+        int closerIdx = -1;
+        if (!closers.isEmpty()) closerIdx = ins.indexOf(closers.get(0));
+        for (int q = 0; q < ins.size(); q++) {
+            AbstractInsnNode x = ins.get(q);
+            if (covered.contains(x)) continue;
+            if (x.getOpcode() == Opcodes.AALOAD && q <= closerIdx) return null;
+        }
         order.addAll(fresh);
         if (order.isEmpty()) return null;
 

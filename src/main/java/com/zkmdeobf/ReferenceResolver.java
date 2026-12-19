@@ -170,7 +170,7 @@ public final class ReferenceResolver {
                     Object r = MiniInterpreter.run(ctx, rc, m, box);
                     if (r instanceof java.lang.reflect.Method mm) return new Resolved(mm, null);
                     if (r instanceof java.lang.reflect.Field ff) return new Resolved(null, ff, null, null);
-                    if (r instanceof Class cc) return new Resolved(null, null, cc, null);
+                    if (r instanceof Class<?> cc) return new Resolved(null, null, cc, null);
                 } catch (MiniInterpreter.Bail b) {
 
                 }

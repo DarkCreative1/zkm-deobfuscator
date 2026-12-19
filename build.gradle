@@ -17,12 +17,16 @@ repositories {
 }
 
 dependencies {
+    // All dependencies are vendored under lib/ so the build works offline.
+    // Provenance, licenses and SHA-256 checksums: lib/README.md, lib/SHA256SUMS.
     implementation files('lib/asm-9.8.jar', 'lib/asm-tree-9.8.jar', 'lib/asm-commons-9.8.jar')
+    testImplementation files('lib/junit-platform-console-standalone-1.12.2.jar')
 }
 
 tasks.withType(JavaCompile).configureEach {
     options.encoding = 'UTF-8'
     options.release = 17
+    options.compilerArgs += ['-Xlint:all', '-Werror']
 }
 
 tasks.withType(Javadoc).configureEach {
@@ -35,15 +39,34 @@ application {
 }
 
 tasks.named('test') {
-    enabled = false
+    useJUnitPlatform()
+    // AllTests spawns CLI subprocesses that build their classpath from
+    // java.class.path; under a Gradle test worker that property does not
+    // contain the test runtime classpath, so hand it over explicitly.
+    systemProperty 'zkm.test.classpath', sourceSets.test.runtimeClasspath.asPath
+    testLogging {
+        events = ['failed']
+        exceptionFormat = 'full'
+    }
 }
 
-tasks.register('corpusTest', JavaExec) {
-    group = 'verification'
-    description = 'Runs the Java assertion suite (AllTests) over the bundled corpus.'
-    dependsOn tasks.named('compileTestJava')
-    mainClass = 'com.zkmdeobf.AllTests'
-    classpath = sourceSets.test.runtimeClasspath
+// JaCoCo coverage is opt-in (-Pcoverage) so a plain build stays fully
+// offline: the JaCoCo agent is resolved from Maven Central on first use and
+// then cached by Gradle. CI runs with -Pcoverage.
+if (providers.gradleProperty('coverage').isPresent()) {
+    apply plugin: 'jacoco'
+    jacoco {
+        toolVersion = '0.8.12'
+    }
+    tasks.named('test') {
+        finalizedBy 'jacocoTestReport'
+    }
+    tasks.named('jacocoTestReport') {
+        reports {
+            xml.required = true
+            html.required = true
+        }
+    }
 }
 
 def corpusSets = ['demo1-zkm27', 'demo2-zkm27', 'demo3-zkm27',
@@ -60,7 +83,10 @@ corpusSets.each { s ->
         def inJar = dir.toPath().resolve('obf.jar')
         def outJar = dir.toPath().resolve('deobf.jar')
         def mapFile = file("corpus/changelogs/${s}.txt")
-        args = [inJar.toString(), '-o', outJar.toString(), '--map', mapFile.toString()]
+        // --dyn is safe here: every corpus jar is first-party synthetic code
+        // built from corpus/src. It is passed explicitly because dynamic
+        // recovery is off by default everywhere else.
+        args = [inJar.toString(), '-o', outJar.toString(), '--map', mapFile.toString(), '--dyn']
     }
 }
 
@@ -68,10 +94,6 @@ tasks.register('deobfuscateAll') {
     group = 'build'
     description = 'Regenerates every deobfuscated corpus jar from its obfuscated input.'
     dependsOn corpusSets.collect { "deobfuscate${it.replace('-', '')}" }
-}
-
-tasks.named('check') {
-    dependsOn 'corpusTest'
 }
 
 def asmJars = configurations.runtimeClasspath
@@ -82,6 +104,8 @@ tasks.register('fatJar', Jar) {
     dependsOn tasks.named('classes')
     archiveClassifier = 'all'
     duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+    preserveFileTimestamps = false
+    reproducibleFileOrder = true
     manifest {
         attributes(
             'Main-Class': 'com.zkmdeobf.Main',
@@ -99,18 +123,98 @@ tasks.register('fatJar', Jar) {
     }
 }
 
+tasks.named('jar') {
+    preserveFileTimestamps = false
+    reproducibleFileOrder = true
+}
+
 tasks.register('smokeTestFatJar', JavaExec) {
     group = 'verification'
     description = 'Runs the bundled corpus through the fat jar to prove it is self-contained.'
     dependsOn tasks.named('fatJar')
     mainClass = 'com.zkmdeobf.Main'
     classpath = files(tasks.named('fatJar').flatMap { it.archiveFile })
-    def f = tasks.named('fatJar').flatMap { it.archiveFile }
-    def tmp = layout.buildDirectory.file('fatjar-smoke')
+    def tmp = layout.buildDirectory.dir('fatjar-smoke')
     outputs.dir(tmp)
     doFirst {
         def out = tmp.get().asFile
         out.mkdirs()
         args = ['corpus/fixtures/demo3D-obf.jar', '-o', new File(out, 'smoke.jar').path]
+    }
+}
+
+// Vendored component metadata for the SBOM: file name prefix ->
+// [upstream coordinate, license, homepage]. Keep in sync with lib/README.md.
+def vendoredComponents = [
+    'asm-9.8.jar': ['org.ow2.asm:asm:9.8', 'BSD-3-Clause', 'https://asm.ow2.io/'],
+    'asm-tree-9.8.jar': ['org.ow2.asm:asm-tree:9.8', 'BSD-3-Clause', 'https://asm.ow2.io/'],
+    'asm-commons-9.8.jar': ['org.ow2.asm:asm-commons:9.8', 'BSD-3-Clause', 'https://asm.ow2.io/'],
+    'junit-platform-console-standalone-1.12.2.jar':
+        ['org.junit.platform:junit-platform-console-standalone:1.12.2', 'EPL-2.0', 'https://junit.org/']
+]
+
+tasks.register('sbom') {
+    group = 'build'
+    description = 'Generates an SPDX 2.3 JSON software bill of materials (build/reports/sbom.spdx.json).'
+    def outFile = layout.buildDirectory.file('reports/sbom.spdx.json')
+    inputs.file('lib/SHA256SUMS')
+    outputs.file(outFile)
+    doLast {
+        def components = []
+        file('lib/SHA256SUMS').readLines('UTF-8').each { line ->
+            def trimmed = line.trim()
+            if (!trimmed || trimmed.startsWith('#')) return
+            def parts = trimmed.split('\\s+', 2)
+            def sha = parts[0]
+            def path = parts[1].replaceFirst '^\\*', ''
+            def name = path.substring(path.lastIndexOf('/') + 1)
+            def meta = vendoredComponents[name] ?: ['unknown', 'NOASSERTION', 'NOASSERTION']
+            components.add([name: name, sha256: sha, coordinate: meta[0],
+                            license: meta[1], homepage: meta[2]])
+        }
+        def esc = { s -> s.replace('\\', '\\\\').replace('"', '\\"') }
+        def purl = { coordinate ->
+            def parts = coordinate.split(':')
+            "pkg:maven/${parts[0]}/${parts[1]}@${parts[2]}"
+        }
+        def pkgJson = components.collect { c ->
+            """    {
+      "type": "Package",
+      "SPDXID": "SPDXRef-Package-${esc(c.name).replaceAll('[^A-Za-z0-9.]', '-')}",
+      "name": "${esc(c.name)}",
+      "downloadLocation": "${esc(c.homepage)}",
+      "licenseConcluded": "${esc(c.license)}",
+      "checksums": [ { "algorithm": "SHA256", "checksumValue": "${c.sha256}" } ],
+      "externalRefs": [ { "referenceCategory": "PACKAGE-MANAGER",
+        "referenceType": "purl",
+        "referenceLocator": "${purl(c.coordinate)}" } ]
+    }"""
+        }.join(',\n')
+        def json = """{
+  "spdxVersion": "SPDX-2.3",
+  "dataLicense": "CC0-1.0",
+  "SPDXID": "SPDXRef-DOCUMENT",
+  "name": "zkm-deobfuscator-${project.version}",
+  "documentNamespace": "https://github.com/DarkCreative1/zkm-deobfuscator/sbom/${project.version}",
+  "creationInfo": {
+    "created": "${java.time.Instant.now().toString()}",
+    "creators": [ "Tool: gradle-sbom-task" ]
+  },
+  "packages": [
+    {
+      "type": "Package",
+      "SPDXID": "SPDXRef-Package-zkm-deobfuscator",
+      "name": "zkm-deobfuscator",
+      "versionInfo": "${project.version}",
+      "downloadLocation": "https://github.com/DarkCreative1/zkm-deobfuscator",
+      "licenseConcluded": "MIT"
+    },
+${pkgJson}
+  ]
+}
+"""
+        outFile.get().asFile.parentFile.mkdirs()
+        outFile.get().asFile.text = json
+        logger.lifecycle("SBOM written to ${outFile.get().asFile}")
     }
 }

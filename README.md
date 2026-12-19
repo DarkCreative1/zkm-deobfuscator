@@ -1,18 +1,41 @@
 # zkm-deobfuscator
 
 [![Java](https://img.shields.io/badge/java-17%2B-ED8B00?logo=openjdk&logoColor=white)](https://adoptium.net/)
-[![ASM](https://img.shields.io/badge/asm-9.8-00599C?logo=openjdk&logoColor=white)](https://asm.ow2.io/)
 [![License](https://img.shields.io/badge/license-MIT-2ea44f.svg)](LICENSE)
 [![CI](https://github.com/DarkCreative1/zkm-deobfuscator/actions/workflows/ci.yml/badge.svg)](https://github.com/DarkCreative1/zkm-deobfuscator/actions/workflows/ci.yml)
 
-A static deobfuscator for jars protected with **Zelix KlassMaster**. It restores
-class, field and method names, decrypts string and integer constants, removes
-ZKM control-flow noise, and emits a verified runnable jar.
-
-Supported corpus builds: **ZKM 27.0.0** and **13.0.0**.
+A static deobfuscator for jars protected with **Zelix KlassMaster** (ZKM). It
+restores class, field and method names, decrypts string and integer constants,
+removes ZKM control-flow noise, and emits a verified runnable jar.
 
 Current version: **v1.0.3**
+
+(See [CHANGELOG.md](CHANGELOG.md) for what is in development.)
+
 ---
+
+## Safety model (read this first)
+
+- **Static analysis is the default.** No code from the input jar is loaded or
+  executed unless you explicitly pass `--dyn`.
+- `--dyn` (dynamic recovery) loads the input jar and runs its class
+  initializers and static helpers **on your machine, without sandboxing**.
+  Use it only on jars you authored or fully trust, and only for authorized
+  analysis.
+- `--run <main>` executes the **output** jar in a child JVM with a bounded
+  heap and a wall-clock timeout. Same trust requirement.
+- Output is written **atomically, only after verification succeeds**. A failed
+  run never leaves a partial or unverified jar, and the input file is never
+  overwritten.
+- This tool is for defending and maintaining **your own** software (recovering
+  from a lost source tree, auditing your own protected builds). Do not use it
+  on software you do not have the rights to analyze. See [SECURITY.md](SECURITY.md).
+
+## Requirements
+
+- JDK 17 or newer (developed and tested on Temurin 17 and 21).
+- The distributed jar is self-contained (ASM is bundled). Building from source
+  needs no network access: all dependencies are vendored under `lib/`.
 
 ## Quick start
 
@@ -32,164 +55,100 @@ java -jar zkm-deobfuscator-1.0.3-all.jar input.jar -o output.jar --map changelog
 Build from source:
 
 ```bash
-./gradlew build
-./gradlew run --args="input.jar -o output.jar --map changelog.txt"
+./gradlew build          # compiles, runs the full test suite, builds jars
+./gradlew fatJar         # build/libs/zkm-deobfuscator-<version>-all.jar
+java -jar build/libs/zkm-deobfuscator-<version>-all.jar input.jar -o output.jar
 ```
-
-Create the runnable jar yourself:
-
-```bash
-./gradlew fatJar
-java -jar build/libs/zkm-deobfuscator-1.0.3-all.jar input.jar -o output.jar
-```
-
----
 
 ## CLI
 
-```bash
-java -jar zkm-deobfuscator-1.0.3-all.jar
-java -jar zkm-deobfuscator-1.0.3-all.jar --help
-java -jar zkm-deobfuscator-1.0.3-all.jar --version
+```text
+java -jar zkm-deobfuscator.jar <input.jar> [options]
 ```
-
-Main options:
 
 | option | effect |
 | --- | --- |
-| `-o, --output <file>` | write the deobfuscated jar |
-| `--map <file>` | ZKM changelog used for exact original names |
-| `--rename` / `--no-rename` | enable/disable heuristic renaming |
-| `--run <main>` | run the produced jar and report exit status |
-| `--no-dyn` | do not load/execute obfuscated classes for dynamic recovery |
+| `-o, --output <file>` | write the deobfuscated jar (atomically, after verification) |
+| `--map <file>` | ZKM changelog used to restore exact original names |
+| `--rename` / `--no-rename` | enable/disable heuristic name generation (default: on). Names from `--map` always apply |
+| `--dyn` | opt in to dynamic recovery: execute input-jar code on the host JVM (default: off, static only) |
+| `--no-dyn` | explicitly disable dynamic recovery (the default) |
+| `--run <main>` | run a class from the produced jar afterwards; requires `--output` |
+| `--run-timeout <s>` | wall-clock timeout for `--run` (default 120) |
+| `--json <file>` | write a machine-readable JSON report of the run |
+| `-h, --help` | show help |
+| `-V, --version` | show the version |
 
-Exit codes:
+Exit codes: `0` success (verification passed), `1` processing, verification,
+output-write or `--run` failure (including timeouts), `2` bad command line.
 
-| code | meaning |
-| --- | --- |
-| 0 | success |
-| 1 | failure, verification error, or bad output |
-| 2 | bad command line |
+Counters printed after a run (all count repaired sites; nothing is guessed):
 
-Counter meanings printed after a run:
+- `str_patched` — encrypted string literals restored
+- `str_skipped` — sites left untouched (pattern not recognised). Non-zero means the jar is not fully clean
+- `salted_groups` — ZKM seed values recovered for salted string decryptors
+- `int_patched` / `int_unresolved` — recovered / still-opaque integer constants
+- `handlers_removed` — fake exception handlers removed
+- `flow_folded` — opaque predicates and constant branches folded
+- `dead_removed` — dead stores, unreachable code and ZKM-generated members removed
+- `ref_inlined` — ZKM resolver calls inlined
+- `param_calls` / `param_callees` — packed call arguments / callee signatures restored
+- `renamed` — members renamed
 
-- `str_patched`: restored string literals
-- `salted_groups`: ZKM seeds recovered for salted string decryptors (printed only when non-zero)
-- `str_skipped`: string sites left untouched because the pattern was not recognised
-- `int_patched`: restored integer/long constants
-- `int_unresolved`: integer/long sites that remained opaque
-- `handlers_removed`: fake exception handlers removed
-- `flow_folded`: constant branches folded
-- `dead_removed`: dead members/code removed
-- `ref_inlined`: ZKM resolver calls inlined
-- `param_calls`: packed call arguments rewritten
-- `param_callees`: packed callee signatures restored
-- `renamed`: members renamed
-
----
+A `verify:` line follows. `OK` means every output class re-parses, its stack
+frames recompute cleanly, and every in-jar reference resolves.
 
 ## How it works
 
-The pipeline reverses ZKM transformations in dependency order:
-
 ```text
-read jar
-  -> whole-program seed propagation
-  -> constant-expression folding of call-site arguments
-  -> string decryption (incl. salted decryptors)
-  -> integer / long recovery
-  -> reference resolver inlining
-  -> parameter unpacking
-  -> control-flow cleanup
-  -> dead member removal
-  -> name restoration
-  -> verification
-  -> write jar
+read jar (validated, size-capped)
+  -> whole-program seed propagation (SeedResolver)
+  -> constant-expression folding of call-site arguments (ConstEval)
+  -> string decryption, incl. salted decryptors (StringRecovery, StringDecryptor)
+  -> integer / long recovery (IntRecovery, LookupRecovery)
+  -> reference resolver inlining (ReferenceResolver)
+  -> parameter unpacking (ParamRestorer)
+  -> control-flow cleanup (FlowSimplifier, Rewriter, DeadArgs)
+  -> dead member removal (Rewriter, ClinitRegenerator)
+  -> name restoration (ChangeLogMap, SemanticRenamer, Renamer)
+  -> verification (Verifier: re-parse, recompute frames, resolve references)
+  -> atomic write
 ```
 
 Design rules:
 
-- Never guess: unrecognised sites are skipped and reported.
-- Verify before writing: parse, recompute stack frames, resolve references.
-- Snapshot/rollback optimistic passes on mismatch.
-- Reflection-aware: risky rewrites are skipped when reflection is present.
-- Dynamic recovery is optional and can be disabled with `--no-dyn`.
+- **Never guess.** Unrecognised sites are skipped and counted
+  (`str_skipped`, `int_unresolved`) instead of being rewritten approximately.
+- **Verify before writing.** Output is checked in memory, written to a temp
+  file, re-read, and only then moved into place.
+- **Reflection-aware.** Risky rewrites are skipped when reflection is present.
+- **Static by default.** Dynamic recovery is a single isolated, opt-in
+  component (`DynamicRecovery`).
 
-### Obfuscated call-site arguments
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the module map and
+[docs/LIMITATIONS.md](docs/LIMITATIONS.md) for what this tool cannot do.
 
-ZKM does not always push literal arguments to its own helpers. A build can emit
-
-```text
-ldc    -1516086690        sipush 16653
-sipush -9153              ldc2_w 5303254598449615218L
-i2c                       lload_2
-ineg                      lxor
-iadd                      invokestatic lookup(int, long)
-invokestatic decrypt(int, int, int)
-```
-
-The literal matchers that read the two or three instructions in front of the
-call see nothing there, so every such site used to be left untouched. The
-pipeline now folds the whole push window first (`ConstEval`), including unary
-conversions, non-adjacent operands and locals whose value is provable from the
-method prologue.
-
-### Salted string decryptors
-
-ZKM 27 can encrypt a class's literals behind a `(III)Ljava/lang/String;`
-decryptor whose third argument is a *seed slice* rather than a constant:
-
-```java
-int idx = (arg0 ^ arg2 ^ C) & M;        // M is normally 0xFFFF
-char[] c = table[idx].toCharArray();
-int sh = shuffle[c[0] & 255];           // 256 entry shuffle table
-int key = arg1 ^ arg2;
-// rolling XOR over c with the two key bytes, then cache[idx] = new String(c)
-```
-
-The seed is threaded through the code and reaches the call site as a slice of a
-method-local `long`. `SeedResolver` recovers it first: one fixed point over the
-call graph, following literal prologues, boxed `Object[]` parameters, plain
-long parameters and virtual overrides, and only accepting a value when every
-source agrees on it. When that succeeds the salt is exact and no search is
-needed.
-
-When the seed enters the jar from outside, it cannot be resolved. The index is
-still bounded by the table length, which turns the unknown seed into at most
-`table.length` candidates per site. Candidates are then scored on the *whole
-group* of sites that share one seed local, and a group is only rewritten when
-exactly one candidate decrypts every site in it to printable text. Ambiguity
-means "leave it alone and report it", never "pick the best looking one".
-
----
-
-## Verification
+## Verification and testing
 
 ```bash
-./gradlew check          # Java assertion suite
-./gradlew corpusTest     # corpus assertions
-./gradlew deobfuscateAll # regenerate corpus/jars/*/deobf.jar
+./gradlew test           # JUnit 5 suite + the 314-assertion corpus suite
+./gradlew build          # everything above plus jars
+./gradlew test -Pcoverage # plus JaCoCo report (first run needs network)
+./gradlew deobfuscateAll # regenerate corpus/jars/*/deobf.jar (byte-identical)
+./gradlew sbom           # SPDX 2.3 software bill of materials
 ```
 
-Current corpus result:
+The bundled corpus is six first-party demo programs (sources in `corpus/src/`)
+protected with ZKM 13.0.0 and 27.0.0; the committed `deobf.jar` files
+regenerate **byte-identical**. CI runs the suite on Ubuntu and Windows with
+JDK 17 and 21. See [docs/TESTING.md](docs/TESTING.md) and
+[docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
-| corpus | status |
-| --- | --- |
-| demo1-zkm13 | OK |
-| demo1-zkm27 | OK |
-| demo2-zkm13 | OK |
-| demo2-zkm27 | OK |
-| demo3-zkm13 | OK |
-| demo3-zkm27 | OK |
+Tested configurations: Temurin JDK 17 and 21 on Ubuntu Latest and Windows
+Latest (CI matrix). Other JDKs/OSes are expected to work (pure Java 17) but
+are not continuously tested.
 
-Nothing is skipped. `str_skipped` and `int_unresolved` are empty for every
-bundled corpus, and no ZKM artefact survives: no decrypt tables, no
-`(IJ)I/J` helper signatures, no `([Ljava/lang/Object;)` signatures, no
-generated field names.
-
----
-
-## Results
+## Results on the bundled corpus
 
 | corpus | ZKM | output equals original | classes | fields | methods |
 | --- | --- | --- | --- | --- | --- |
@@ -199,102 +158,34 @@ generated field names.
 | `demo1-zkm13` | 13.0.0 | yes | 2/2 | 2/2 | 2/2 |
 | `demo2-zkm13` | 13.0.0 | yes | 2/2 | 4/4 | 20/20 |
 | `demo3-zkm13` | 13.0.0 | yes | 9/9 | 20/20 | 46/46 |
-| **total** |  | **6 / 6** | **26/26** | **52/52** | **150/150** |
 
-Aggregate recovery:
-
-| what | count |
-| --- | --- |
-| encrypted strings resolved | 267 |
-| encrypted int / long constants resolved | 69 |
-| bogus exception handlers removed | 125 |
-| dead branches folded | 429 |
-| dead code and ZKM-generated members removed | 620 |
-| reference resolver classes inlined | 7 |
-| parameter-packing call sites rewritten | 57 |
-| parameter-packing method signatures restored | 43 |
-| members renamed | 176 |
-
----
+These numbers cover the bundled first-party corpus only; they are not a claim
+about arbitrary third-party jars.
 
 ## Project layout
 
 ```text
-build.gradle, settings.gradle, gradlew     Gradle build
-lib/                                       ASM 9.8 vendored jars
-src/main/java/com/zkmdeobf/                Java implementation
-src/test/java/                             assertion suite
-corpus/src/                                demo sources
-corpus/jars/                               original/obf/deobf jars
-corpus/changelogs/                         ZKM changelogs
+build.gradle, gradle.properties, gradlew   Gradle build (offline-capable)
+lib/                                       vendored ASM + JUnit jars, checksums, provenance
+src/main/java/com/zkmdeobf/                implementation
+src/test/java/com/zkmdeobf/                JUnit 5 suite + AllTests corpus suite
+corpus/src/                                first-party demo sources
+corpus/jars/                               original / obfuscated / deobfuscated jars
+corpus/changelogs/                         ZKM changelogs for the corpus
 corpus/fixtures/                           small synthetic jars
-corpus/obfuscate/                          ZKM scripts
+corpus/obfuscate/                          ZKM scripts used to build the corpus
+docs/                                      architecture, testing, benchmarks, limitations
 ```
 
-Main Java modules:
+## Contributing
 
-| class | role |
-| --- | --- |
-| `Main` | CLI entry point |
-| `Pipeline` | phase ordering, statistics, verification |
-| `ClassIO` | jar read/write, frame computation, instruction helpers |
-| `Crypto` | XOR, rolling XOR, DES, MUTF-8, split/score decryption |
-| `ConstEval` | folds obfuscated call-site argument expressions back to constants |
-| `SeedResolver` | whole-program propagation of ZKM's per-method seed |
-| `DeadArgs` | neutralises the ZKM arguments nothing reads any more |
-| `DeadArgs` | neutralises the ZKM arguments nothing reads any more |
-| `StringDecryptor` | string call-site resolution |
-| `StringRecovery` | salted `(III)` decryptor seed recovery and decryption |
-| `TableExtractor` | decrypt table extraction from `<clinit>` |
-| `IntRecovery` | `(IJ)I/J` value recovery |
-| `LookupRecovery` | integer lookup table recovery |
-| `MiniInterpreter` | bounded JVM emulator for ZKM helpers |
-| `FlowSimplifier` | dead branch folding, constant propagation |
-| `Rewriter` | handler removal, dead code, member elimination |
-| `ParamRestorer` | parameter packing analysis and rewrite |
-| `ReferenceResolver` | resolver-class/invokedynamic inlining |
-| `ClinitRegenerator` | minimal `<clinit>` emission |
-| `ChangeLogMap` | ZKM changelog parsing |
-| `Renamer` | reflection-safe heuristic renaming |
-
----
-
-## Requirements
-
-- JDK 17 or newer
-- ASM is vendored under `lib/`, so no network access is needed
-
----
-
-## Releases
-
-Release jars are built by the GitHub Actions release workflow. Push a tag:
-
-```bash
-git tag v1.0.0  # replace with the release tag
-git push origin v1.0.0
-```
-
-Or start the workflow manually from the Actions tab.
-
----
-
-## Limitations
-
-- Exact member names require the ZKM changelog.
-- A `static final` constant inlined and deleted by ZKM is not always recoverable.
-- A seed that enters the jar from outside it (a public entry point called by
-  something else) cannot be resolved, so integer constants behind it stay
-  opaque. They are counted in `int_unresolved` instead of being silently left
-  behind, so a non-zero value is an honest signal that the jar is not fully
-  clean.
-- Only Zelix KlassMaster is targeted; other obfuscators are out of scope.
-
----
+See [CONTRIBUTING.md](CONTRIBUTING.md). Good first issues are tagged in the
+issue tracker; [ROADMAP.md](ROADMAP.md) lists planned work.
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
+for the bundled ASM (BSD-3-Clause) and test-only JUnit (EPL-2.0) components.
 
-Zelix KlassMaster is a commercial product of Zelix Pty Ltd. This project is not
-affiliated with or endorsed by Zelix.
+Zelix KlassMaster is a commercial product of Zelix Pty Ltd. This project is
+not affiliated with or endorsed by Zelix.

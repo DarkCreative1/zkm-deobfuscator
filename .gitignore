@@ -48,3 +48,8 @@ ZKM_O.ser
 *.log
 _scratch/
 tmp/
+
+# Local-only material that must never be published
+# (user-provided sample jars of unknown provenance, AI session memory)
+denenecekjarlar/
+.workbuddy-ai/
