@@ -1,14 +1,7 @@
 package com.zkmdeobf;
 
-import org.objectweb.asm.Type;
 import org.objectweb.asm.tree.*;
 
-import java.io.File;
-import java.lang.reflect.Field;
-import java.lang.reflect.Method;
-import java.lang.reflect.Modifier;
-import java.net.URL;
-import java.net.URLClassLoader;
 import java.util.*;
 
 public final class Pipeline {
@@ -21,11 +14,25 @@ public final class Pipeline {
                         int saltedGroups) {}
     public record Result(Map<String, byte[]> jar, Stats stats, boolean verified, String verifyLog) {}
 
+    /**
+     * Legacy entry point: configuration is read from {@code zkmdeobf.*} system
+     * properties via {@link Config#fromSystemProperties()}. Dynamic recovery is
+     * OFF unless {@code zkmdeobf.dyn=true} is set explicitly.
+     */
+    @Deprecated
     public static Result deobfuscateJar(String input) throws Exception {
+        return deobfuscateJar(input, Config.fromSystemProperties());
+    }
+
+    /**
+     * Runs the full pipeline over {@code input} with an explicit, typed
+     * configuration. When {@link Config#dynamicRecovery()} is false no code
+     * from the input jar is loaded or executed.
+     */
+    public static Result deobfuscateJar(String input, Config config) throws Exception {
         Map<String, ClassNode> classes = ClassIO.readJar(input);
         Map<String, byte[]> raw = ClassIO.readRaw(input);
         staticTableCache.clear();
-        tableCache.clear();
         // Recover ZKM's per-method seed before anything mutates the classes: the
         // value only reaches a method through a parameter, so it has to be
         // derived from the whole call graph while the code is still intact.
@@ -37,7 +44,8 @@ public final class Pipeline {
         }
         int strP = 0, intP = 0, handR = 0, fold = 0, dead = 0, refIn = 0, strSaltedGroups = 0;
         List<String> strSkip = new ArrayList<>(), intUnres = new ArrayList<>();
-        URLClassLoader dyn = dynLoader(input);
+        DynamicRecovery dyn = config.dynamicRecovery()
+                ? DynamicRecovery.create(java.nio.file.Path.of(input)) : null;
         Map<String, ClassNode> finalClasses = classes;
         boolean doRename = false;
         int renamed = 0, paramCalls = 0, paramCallees = 0;
@@ -69,11 +77,11 @@ public final class Pipeline {
                     for (MethodNode m : cn.methods) {
                         for (StringDecryptor.LookupSite s : StringDecryptor.lookupSites(cn, m, lkDesc)) {
                             String pl = null;
-                            if (dyn != null) pl = dynInvokeLookup(dyn, cn, s);
+                            if (dyn != null) pl = dyn.invokeLookup(cn, s);
                             if (pl == null) pl = bySite.get(s);
-                            if (pl == null) { strSkip.add(cn.name + "::" + s.mName() + " lookup-cozum-yok"); continue; }
+                            if (pl == null) { strSkip.add(cn.name + "::" + s.mName() + " lookup-unresolved"); continue; }
                             if (Rewriter.patchCallSite(m, s.from(), s.invoke(), pl)) strP++;
-                            else strSkip.add(cn.name + "::" + s.mName() + " guvensiz-aralik");
+                            else strSkip.add(cn.name + "::" + s.mName() + " unsafe-range");
                         }
                     }
                 }
@@ -81,11 +89,11 @@ public final class Pipeline {
                 for (MethodNode m : cn.methods) {
                     for (StringDecryptor.IJStringSite s : StringDecryptor.ijStringSites(cn, m)) {
                         String pl = null;
-                        if (dyn != null) pl = dynInvokeString(dyn, cn, s);
+                        if (dyn != null) pl = dyn.invokeString(cn, s);
                         if (pl == null) pl = staticDesString(cn, s);
-                        if (pl == null) { strSkip.add(cn.name + "::" + s.mName() + " des-cozum-yok"); continue; }
+                        if (pl == null) { strSkip.add(cn.name + "::" + s.mName() + " des-unresolved"); continue; }
                         if (Rewriter.patchCallSite(m, s.from(), s.invoke(), pl)) strP++;
-                        else strSkip.add(cn.name + "::" + s.mName() + " guvensiz-aralik");
+                        else strSkip.add(cn.name + "::" + s.mName() + " unsafe-range");
                     }
                 }
 
@@ -115,7 +123,7 @@ public final class Pipeline {
                         String pl = null;
 
                         if (dyn != null)
-                            pl = dynTableValue(dyn, cn, dynTables, input, s.field(), s.idx());
+                            pl = dyn.tableValue(cn, dynTables, s.field(), s.idx());
                         if (pl == null && table != null && s.idx() >= 0 && s.idx() < table.size())
                             pl = table.get(s.idx());
                         if (pl == null) {
@@ -128,18 +136,18 @@ public final class Pipeline {
                         }
                         if (pl == null) { strSkip.add(cn.name + "::" + s.mName() + " table-missing"); continue; }
                         if (Rewriter.patchCallSite(m, s.from(), s.to(), pl)) strP++;
-                        else strSkip.add(cn.name + "::" + s.mName() + " guvensiz-aralik");
+                        else strSkip.add(cn.name + "::" + s.mName() + " unsafe-range");
                     }
                 }
 
                 if (dyn != null) {
                     for (MethodNode m : cn.methods) {
                         for (StringDecryptor.StrFieldSite s : StringDecryptor.stringFieldSites(cn, m)) {
-                            String pl = dynStringValue(dyn, cn, s.field());
+                            String pl = dyn.stringValue(cn, s.field());
                             if (pl == null) pl = staticSingle(cn, s.field());
                             if (pl == null) { strSkip.add(cn.name + "::" + s.mName() + " field-missing"); continue; }
                             if (Rewriter.patchCallSite(m, s.getstatic(), s.getstatic(), pl)) strP++;
-                            else strSkip.add(cn.name + "::" + s.mName() + " guvensiz-aralik");
+                            else strSkip.add(cn.name + "::" + s.mName() + " unsafe-range");
                         }
                     }
                 } else {
@@ -148,7 +156,7 @@ public final class Pipeline {
                             String pl = staticSingle(cn, s.field());
                             if (pl == null) { strSkip.add(cn.name + "::" + s.mName() + " field-missing"); continue; }
                             if (Rewriter.patchCallSite(m, s.getstatic(), s.getstatic(), pl)) strP++;
-                            else strSkip.add(cn.name + "::" + s.mName() + " guvensiz-aralik");
+                            else strSkip.add(cn.name + "::" + s.mName() + " unsafe-range");
                         }
                     }
                 }
@@ -166,12 +174,12 @@ public final class Pipeline {
                     for (IntRecovery.Site s : sites) {
                         if (s.invoke() != null) handled.add(s.invoke());
                         Object stat = staticIntValue(cn, s, classes, dyn);
-                        Object run = dyn == null ? null : dynInvoke(dyn, cn, m, s);
+                        Object run = dyn == null ? null : dyn.invokeIntLong(cn, m, s);
                         if (stat != null && run != null && !stat.equals(run)) {
                             // The static value contradicts what the real lookup
                             // returns: the key (and with it the seed) is wrong.
                             seedSuspect = true;
-                            intUnres.add(cn.name + "::" + s.mName() + " seed-catisti");
+                            intUnres.add(cn.name + "::" + s.mName() + " seed-conflict");
                             continue;
                         }
                         Object v = stat != null ? stat : run;
@@ -188,7 +196,7 @@ public final class Pipeline {
                         }
                         if (ok) intP++;
                         else {
-                            intUnres.add(cn.name + "::" + s.mName() + "@" + s.arg() + " guvensiz");
+                            intUnres.add(cn.name + "::" + s.mName() + "@" + s.arg() + " unsafe");
                             seedSuspect = true;
                         }
                     }
@@ -237,10 +245,9 @@ public final class Pipeline {
             }
 
             ChangeLogMap changelog = null;
-            String mapPath = System.getProperty("zkmdeobf.changelog");
-            if (mapPath != null) {
+            if (config.changelog() != null) {
                 try {
-                    changelog = ChangeLogMap.parse(mapPath);
+                    changelog = ChangeLogMap.parse(config.changelog().toString());
                 } catch (Throwable t) {
                     strSkip.add("changelog-error:" + t.getClass().getSimpleName());
                 }
@@ -266,7 +273,7 @@ public final class Pipeline {
                             regenedAll.add(cn.name);
                         }
                     } catch (Throwable t) {
-                        strSkip.add(cn.name + " clinit-rejen-hatasi");
+                        strSkip.add(cn.name + " clinit-regen-error");
                     }
                 }
                 dead += Rewriter.removeDeadMethods(classes);
@@ -276,7 +283,7 @@ public final class Pipeline {
                     dead += Rewriter.stripClinitLocalStatics(classes,
                             changelog == null ? null : changelog.originalFields);
                 } catch (Throwable t) {
-                    strSkip.add("clinit-yerel-hatasi");
+                    strSkip.add("clinit-local-error");
                 }
 
                 try {
@@ -314,7 +321,7 @@ public final class Pipeline {
                         }
                     }
                 } catch (Throwable t) {
-                    strSkip.add(cn.name + " param-analiz-hatasi");
+                    strSkip.add(cn.name + " param-analysis-error");
                 }
             }
             try {
@@ -338,7 +345,7 @@ public final class Pipeline {
                 try {
                     if (ParamRestorer.rewriteCallee(e.getValue(), e.getKey())) paramCallees0++;
                 } catch (Throwable t) {
-                    strSkip.add(e.getValue().name + " param-callee-hatasi");
+                    strSkip.add(e.getValue().name + " param-callee-error");
                 }
             }
             paramCallees += paramCallees0;
@@ -377,8 +384,10 @@ public final class Pipeline {
                 // neutralisation and the cleanup that exposes the next link
                 // alternate until nothing changes.
                 java.util.Set<String> reflOpt2 = Renamer.reflectiveNames(classes);
+                int deadBefore = dead;
                 for (int round = 0; round < 40; round++) {
                     int cut;
+                    int foldBefore = fold;
                     try {
                         cut = DeadArgs.neutralize(classes);
                     } catch (Throwable t) {
@@ -402,14 +411,19 @@ public final class Pipeline {
                         }
                     dead += Rewriter.removeDeadMethods(classes);
                     dead += Rewriter.removeDeadFields(classes, regenedAll, manufactured, origFields);
-                    if (cut == 0) break;
+                    // a quiet cut is not enough: the cleanup at the tail of a
+                    // round (foldJumps, collapseGotos, dead stores) can expose
+                    // work for the next round's head, so stop only when a full
+                    // round changed nothing at all
+                    if (cut == 0 && fold == foldBefore && dead == deadBefore) break;
+                    deadBefore = dead;
                 }
             } catch (Throwable t) {
                 strSkip.add("dead-arg-cleanup-error:" + t.getClass().getSimpleName());
             }
 
             try {
-            doRename = !"false".equals(System.getProperty("zkmdeobf.rename", "true"));
+            doRename = config.rename();
             Map<String, String> mapping = new LinkedHashMap<>();
             if (changelog != null) {
                 mapping.putAll(changelog.buildMapping(classes));
@@ -420,10 +434,19 @@ public final class Pipeline {
                 }
             }
             if (doRename) {
+                // names the code's own usage implies, for members no changelog
+                // named. Before the generated fallbacks so a real suggestion
+                // occupies the slot first; the changelog went in even earlier.
+                for (Map.Entry<String, String> se
+                        : SemanticRenamer.infer(classes, mapping).entrySet())
+                    mapping.putIfAbsent(se.getKey(), se.getValue());
                 Map<String, String> heur = Renamer.buildMapping(classes, dyn);
                 for (Map.Entry<String, String> he : heur.entrySet())
                     mapping.putIfAbsent(he.getKey(), he.getValue());
             }
+            // An explicit --map changelog applies even when heuristic renaming
+            // is disabled: --no-rename turns off name *generation*, not the
+            // names the user explicitly supplied.
             if (!mapping.isEmpty()) {
                 renamed = mapping.size();
                 finalClasses = Renamer.apply(classes, mapping);
@@ -462,9 +485,9 @@ public final class Pipeline {
             for (Map.Entry<String, ClassNode> e : finalClasses.entrySet()) {
                 try { final2.put(e.getKey(), ClassIO.toBytes(e.getValue())); }
                 catch (Exception ex) {
-                    if (Boolean.getBoolean("zkmdeobf.debugWrite"))
-                        System.err.println("[yazim-hatasi] " + e.getKey() + ": " + ex);
-                    strSkip.add(e.getKey() + " yazim-hatasi:" + ex.getClass().getSimpleName());
+                    if (config.debugWrite())
+                        System.err.println("[write-error] " + e.getKey() + ": " + ex);
+                    strSkip.add(e.getKey() + " write-error:" + ex.getClass().getSimpleName());
                     // Never drop a class: fall back to the already-encoded (or
                     // raw) bytes from the first pass instead of emitting a jar
                     // with a missing member of the hierarchy.
@@ -477,172 +500,11 @@ public final class Pipeline {
             }
             out = final2;
         }
-        Verify v = verifyJar(out);
-        Verify r = verifyRefs(out);
-        if (v.ok() && !r.ok()) v = new Verify(false, v.log() + " | referans: " + r.log());
+        Verifier.Result v = Verifier.Result.combine(
+                Verifier.verifyClasses(out), Verifier.verifyReferences(out));
         return new Result(out, new Stats(strP, strSkip, intP, intUnres, handR, fold, dead,
                 refIn, paramCalls, paramCallees, renamed, classes.size(), strSaltedGroups),
                 v.ok(), v.log());
-    }
-
-    private record Verify(boolean ok, String log) {}
-
-    private static Verify verifyRefs(Map<String, byte[]> out) {
-        Map<String, org.objectweb.asm.tree.ClassNode> cs = new LinkedHashMap<>();
-        for (Map.Entry<String, byte[]> en : out.entrySet()) {
-            if (!en.getKey().endsWith(".class")) continue;
-            try {
-                org.objectweb.asm.tree.ClassNode cn = new org.objectweb.asm.tree.ClassNode();
-                new org.objectweb.asm.ClassReader(en.getValue()).accept(cn, 0);
-                cs.put(cn.name, cn);
-            } catch (Throwable t) {
-                return new Verify(false, "parse:" + en.getKey());
-            }
-        }
-        int bad = 0;
-        String first = "";
-        for (org.objectweb.asm.tree.ClassNode cn : cs.values()) {
-            for (MethodNode m : cn.methods) {
-                for (AbstractInsnNode n = m.instructions.getFirst(); n != null; n = n.getNext()) {
-                    if (n instanceof MethodInsnNode mi) {
-                        if (!cs.containsKey(mi.owner)) continue;
-                        if (!memberExists(cs, mi.owner, mi.name, mi.desc, true)) {
-                            bad++;
-                            if (first.isEmpty())
-                                first = cn.name + "." + m.name + " -> " + mi.owner + "." + mi.name + mi.desc;
-                        }
-                    } else if (n instanceof FieldInsnNode fi) {
-                        if (!cs.containsKey(fi.owner)) continue;
-                        if (!fieldExists(cs, fi.owner, fi.name)) {
-                            bad++;
-                            if (first.isEmpty())
-                                first = cn.name + "." + m.name + " -> " + fi.owner + "." + fi.name;
-                        }
-                    }
-                }
-            }
-        }
-        if (bad > 0) return new Verify(false, bad + " cozulemeyen referans (" + first + ")");
-        return new Verify(true, "referans butun");
-    }
-
-    private static boolean memberExists(Map<String, org.objectweb.asm.tree.ClassNode> cs,
-                                        String owner, String name, String desc, boolean method) {
-        Set<String> seen = new HashSet<>();
-        org.objectweb.asm.tree.ClassNode cn = cs.get(owner);
-        while (cn != null && seen.add(cn.name)) {
-            for (MethodNode m : cn.methods)
-                if (m.name.equals(name) && m.desc.equals(desc)) return true;
-            if (cn.interfaces != null)
-                for (String itf : cn.interfaces) {
-                    org.objectweb.asm.tree.ClassNode icn = cs.get(itf);
-                    if (icn != null) for (MethodNode m : icn.methods)
-                        if (m.name.equals(name) && m.desc.equals(desc)) return true;
-                }
-            if (cn.superName == null) break;
-            org.objectweb.asm.tree.ClassNode up = cs.get(cn.superName);
-            if (up == null) {
-                // The hierarchy leaves the jar here. Treating that as "the member
-                // probably lives outside" hides broken output: a callee whose
-                // descriptor was restored while a caller kept the packed one
-                // links fine but fails at run time. Ask the JVM instead.
-                Boolean ext = externalMethod(cn.superName, name, desc);
-                return ext == null || ext;
-            }
-            cn = up;
-        }
-        return false;
-    }
-
-    /** {@code null} when the class or the answer cannot be determined. */
-    private static Boolean externalMethod(String owner, String name, String desc) {
-        try {
-            Class<?> c = Class.forName(owner.replace('/', '.'), false,
-                    ClassLoader.getSystemClassLoader());
-            java.lang.reflect.Method m = findMethod(c, name, desc, new HashSet<>());
-            return m != null;
-        } catch (Throwable t) {
-            return null;
-        }
-    }
-
-    private static java.lang.reflect.Method findMethod(Class<?> c, String name, String desc,
-                                                       Set<Class<?>> seen) {
-        if (c == null || !seen.add(c)) return null;
-        try {
-            return c.getDeclaredMethod(name, paramTypes(desc));
-        } catch (Throwable ignored) {
-            // keep walking
-        }
-        for (Class<?> itf : c.getInterfaces()) {
-            java.lang.reflect.Method m = findMethod(itf, name, desc, seen);
-            if (m != null) return m;
-        }
-        return findMethod(c.getSuperclass(), name, desc, seen);
-    }
-
-    private static Class<?>[] paramTypes(String desc) throws ClassNotFoundException {
-        org.objectweb.asm.Type[] ts = org.objectweb.asm.Type.getArgumentTypes(desc);
-        Class<?>[] o = new Class<?>[ts.length];
-        for (int i = 0; i < ts.length; i++) o[i] = classOf(ts[i]);
-        return o;
-    }
-
-    private static Class<?> classOf(org.objectweb.asm.Type t) throws ClassNotFoundException {
-        return switch (t.getSort()) {
-            case org.objectweb.asm.Type.VOID -> void.class;
-            case org.objectweb.asm.Type.BOOLEAN -> boolean.class;
-            case org.objectweb.asm.Type.CHAR -> char.class;
-            case org.objectweb.asm.Type.BYTE -> byte.class;
-            case org.objectweb.asm.Type.SHORT -> short.class;
-            case org.objectweb.asm.Type.INT -> int.class;
-            case org.objectweb.asm.Type.FLOAT -> float.class;
-            case org.objectweb.asm.Type.LONG -> long.class;
-            case org.objectweb.asm.Type.DOUBLE -> double.class;
-            default -> Class.forName(t.getDescriptor().replace('/', '.')
-                    .replace(";", "").replace("[", "[") , false, ClassLoader.getSystemClassLoader());
-        };
-    }
-
-    private static boolean fieldExists(Map<String, org.objectweb.asm.tree.ClassNode> cs,
-                                        String owner, String name) {
-        Set<String> seen = new HashSet<>();
-        org.objectweb.asm.tree.ClassNode cn = cs.get(owner);
-        while (cn != null && seen.add(cn.name)) {
-            for (FieldNode f : cn.fields)
-                if (f.name.equals(name)) return true;
-            if (cn.interfaces != null)
-                for (String itf : cn.interfaces) {
-                    org.objectweb.asm.tree.ClassNode icn = cs.get(itf);
-                    if (icn != null) for (FieldNode f : icn.fields)
-                        if (f.name.equals(name)) return true;
-                }
-            if (cn.superName == null) break;
-            org.objectweb.asm.tree.ClassNode up = cs.get(cn.superName);
-            if (up == null) return true;
-            cn = up;
-        }
-        return false;
-    }
-
-    private static Verify verifyJar(Map<String, byte[]> out) {
-        int n = 0, fail = 0;
-        String firstErr = "";
-        for (Map.Entry<String, byte[]> en : out.entrySet()) {
-            if (!en.getKey().endsWith(".class")) continue;
-            n++;
-            try {
-                org.objectweb.asm.tree.ClassNode cn = new org.objectweb.asm.tree.ClassNode();
-                new org.objectweb.asm.ClassReader(en.getValue()).accept(cn, 0);
-                ClassIO.toBytes(cn);
-            } catch (Throwable t) {
-                fail++;
-                if (firstErr.isEmpty()) firstErr = en.getKey() + ":" + t.getClass().getSimpleName();
-            }
-        }
-        if (n == 0) return new Verify(false, "class-missing");
-        if (fail > 0) return new Verify(false, fail + "/" + n + " frame-hatasi (" + firstErr + ")");
-        return new Verify(true, n + " class parse+frame OK");
     }
 
     private static final Map<String, TableExtractor.Tables> staticTableCache = new java.util.HashMap<>();
@@ -787,122 +649,4 @@ public final class Pipeline {
         return null;
     }
 
-    private static URLClassLoader dynLoader(String jar) {
-        // Untrusted-input escape hatch: --no-dyn disables ALL dynamic
-        // recovery (class loading + reflective invocation of obfuscated code).
-        if ("false".equals(System.getProperty("zkmdeobf.dyn", "true"))) return null;
-        try {
-            return new URLClassLoader(new URL[]{new File(jar).toURI().toURL()},
-                    ClassLoader.getSystemClassLoader().getParent());
-        } catch (Exception e) { return null; }
-    }
-
-    private static final Map<String, Map<String, List<String>>> tableCache = new HashMap<>();
-
-    private static String dynTableValue(URLClassLoader dyn, ClassNode cn,
-                                        Map<String, List<String>> cache, String input,
-                                        String field, int idx) {
-        try {
-            if (idx < 0) return null;
-            List<String> arr = cache.get(field);
-            if (arr == null) {
-                Class<?> c = Class.forName(cn.name.replace('/', '.'), true, dyn);
-                Field f = null;
-                for (Field ff : c.getDeclaredFields())
-                    if (ff.getName().equals(field) && ff.getType() == String[].class) f = ff;
-                if (f == null) return null;
-                f.setAccessible(true);
-                String[] a = (String[]) f.get(null);
-                if (a == null) return null;
-                arr = Arrays.asList(a);
-                cache.put(field, arr);
-            }
-            return idx < arr.size() ? arr.get(idx) : null;
-        } catch (Throwable t) { return null; }
-    }
-
-    private static String dynStringValue(URLClassLoader dyn, ClassNode cn, String field) {
-        try {
-            Class<?> c = Class.forName(cn.name.replace('/', '.'), true, dyn);
-            Field f = null;
-            for (Field ff : c.getDeclaredFields())
-                if (ff.getName().equals(field) && ff.getType() == String.class) f = ff;
-            if (f == null) return null;
-            f.setAccessible(true);
-            return (String) f.get(null);
-        } catch (Throwable t) { return null; }
-    }
-
-    private static Object dynInvoke(URLClassLoader dyn, ClassNode cn, MethodNode m, IntRecovery.Site s) {
-        try {
-            String tName = null, tDesc = null;
-            if (s.invoke() instanceof org.objectweb.asm.tree.MethodInsnNode mi) {
-                tName = mi.name;
-                tDesc = mi.desc;
-            }
-            Class<?> c = Class.forName(cn.name.replace('/', '.'), true, dyn);
-            for (Method m2 : c.getDeclaredMethods()) {
-                if (!Modifier.isStatic(m2.getModifiers()) || m2.getParameterCount() != 2) continue;
-                if (tName != null && (!m2.getName().equals(tName)
-                        || !Type.getMethodDescriptor(m2).equals(tDesc))) continue;
-                Class<?>[] p = m2.getParameterTypes();
-                if (p[0] != int.class || p[1] != long.class) continue;
-                boolean wantInt = m2.getReturnType() == int.class;
-                boolean wantLong = m2.getReturnType() == long.class;
-                if (!wantInt && !wantLong) continue;
-                m2.setAccessible(true);
-                return m2.invoke(null, s.arg(), s.key());
-            }
-        } catch (Throwable t) {  }
-        return null;
-    }
-
-    private static String dynInvokeLookup(URLClassLoader dyn, ClassNode cn,
-                                          StringDecryptor.LookupSite s) {
-        try {
-            if (!(s.invoke() instanceof org.objectweb.asm.tree.MethodInsnNode mi)) return null;
-            Class<?> c = Class.forName(cn.name.replace('/', '.'), true, dyn);
-            for (Method m2 : c.getDeclaredMethods()) {
-                if (!Modifier.isStatic(m2.getModifiers()) || !m2.getName().equals(mi.name)) continue;
-                if (!Type.getMethodDescriptor(m2).equals(mi.desc)) continue;
-                if (m2.getReturnType() != String.class) continue;
-                Class<?>[] p = m2.getParameterTypes();
-                m2.setAccessible(true);
-                if (mi.desc.equals("(II)Ljava/lang/String;") && p.length == 2
-                        && p[0] == int.class && p[1] == int.class) {
-                    return (String) m2.invoke(null, s.encIdx(), s.key());
-                }
-                if (mi.desc.equals("(III)Ljava/lang/String;") && p.length == 3
-                        && p[0] == int.class && p[1] == int.class && p[2] == int.class) {
-                    // Third arg is a salt/nonce captured at the call site; never hardcode.
-                    return (String) m2.invoke(null, s.encIdx(), s.key(), s.extra());
-                }
-            }
-        } catch (Throwable t) {  }
-        return null;
-    }
-
-    private static String dynInvokeString(URLClassLoader dyn, ClassNode cn,
-                                          StringDecryptor.IJStringSite s) {
-        try {
-            String tName = null, tDesc = null;
-            if (s.invoke() instanceof org.objectweb.asm.tree.MethodInsnNode mi) {
-                tName = mi.name;
-                tDesc = mi.desc;
-            }
-            Class<?> c = Class.forName(cn.name.replace('/', '.'), true, dyn);
-            for (Method m2 : c.getDeclaredMethods()) {
-                if (!Modifier.isStatic(m2.getModifiers()) || m2.getParameterCount() != 2) continue;
-                if (tName != null && (!m2.getName().equals(tName)
-                        || !Type.getMethodDescriptor(m2).equals(tDesc))) continue;
-                Class<?>[] p = m2.getParameterTypes();
-                if (p[0] != int.class || p[1] != long.class) continue;
-                if (m2.getReturnType() != String.class) continue;
-                m2.setAccessible(true);
-                Object r = m2.invoke(null, s.arg(), s.key());
-                return (String) r;
-            }
-        } catch (Throwable t) {  }
-        return null;
-    }
 }

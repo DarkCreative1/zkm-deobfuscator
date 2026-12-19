@@ -1,0 +1,49 @@
+name: Feature request
+description: Suggest an improvement or new capability
+title: "[Feature]: "
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the suggestion. Note: this project will not accept contributions that expand bypassing of third-party software protections; features must serve maintaining and auditing your own software.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem does this solve?
+      description: "Describe the situation that would be better with this feature."
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: "What should the tool do differently? CLI shape, output, or API if applicable."
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: "Workarounds you use today, or other designs you rejected."
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - CLI / usability
+        - Recovery accuracy (strings, ints, names)
+        - Performance
+        - Security / safe defaults
+        - Build / packaging
+        - Documentation
+        - Other
+    validations:
+      required: true
+  - type: checkboxes
+    id: willingness
+    attributes:
+      label: Contribution
+      options:
+        - label: I would be willing to implement this myself (with maintainer agreement first)
+          required: false

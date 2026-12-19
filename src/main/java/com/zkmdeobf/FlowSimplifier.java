@@ -366,6 +366,8 @@ public final class FlowSimplifier {
         if (Rewriter.hasJsrRet(m)) return 0;
         int n = 0;
         n += foldBranches(cn, m, consts, getters, seedLocals);
+        n += foldKnownLocalBranches(m, consts);
+        n += propagateConstLocals(m);
         n += foldConstants(m);
         n += foldLongConstants(m);
         n += foldJumps(m);
@@ -494,8 +496,365 @@ public final class FlowSimplifier {
         return n;
     }
 
-    static int foldSwitches(MethodNode m) {
+    /**
+     * ZKM also builds opaque predicates from locals: a slot whose every write
+     * stores the type's default value (0 / null) holds that value on every
+     * path, because the JVM zero-initialises locals — even a read before the
+     * store sees the same value. Branching on such a slot is decidable. The
+     * dead branch is deleted and the taken one becomes a plain goto, which
+     * removes the {@code boolean var = false; if (!var)} scaffolding the
+     * decompiler otherwise renders all over the method.
+     */
+    static int foldKnownLocalBranches(MethodNode m, Map<String, Const> consts) {
+        if (Rewriter.hasJsrRet(m)) return 0;
+        List<AbstractInsnNode> ins = ClassIO.list(m);
+        Map<Integer, Character> kind = new HashMap<>();  // 'i' always-zero int, 'n' always-null ref
+        Map<Integer, Integer> writes = new HashMap<>();
+        Set<Integer> poison = new HashSet<>();
+        for (int k = 0; k < ins.size(); k++) {
+            AbstractInsnNode n = ins.get(k);
+            int op = n.getOpcode();
+            if (n instanceof VarInsnNode v) {
+                switch (op) {
+                    case Opcodes.ISTORE -> {
+                        writes.merge(v.var, 1, Integer::sum);
+                        AbstractInsnNode p = prevReal(ins, k);
+                        boolean zero = p != null && isProvenZero(p, consts);
+                        if (!zero)
+                            kind.put(v.var, 'x');
+                        else kind.merge(v.var, 'i', (a, b) -> a == 'i' ? 'i' : 'x');
+                    }
+                    case Opcodes.ASTORE -> {
+                        writes.merge(v.var, 1, Integer::sum);
+                        AbstractInsnNode p = prevReal(ins, k);
+                        if (p == null || p.getOpcode() != Opcodes.ACONST_NULL)
+                            kind.put(v.var, 'x');
+                        else kind.merge(v.var, 'n', (a, b) -> a == 'n' ? 'n' : 'x');
+                    }
+                    case Opcodes.LSTORE, Opcodes.DSTORE -> {
+                        poison.add(v.var);
+                        poison.add(v.var + 1);
+                    }
+                    default -> { }
+                }
+            } else if (op == Opcodes.IINC && n instanceof IincInsnNode ii) {
+                writes.merge(ii.var, 1, Integer::sum);
+            }
+        }
+        Set<Integer> decided = new HashSet<>();
+        for (Map.Entry<Integer, Integer> e : writes.entrySet()) {
+            char k = kind.getOrDefault(e.getKey(), 'x');
+            if (k == 'i' || k == 'n') decided.add(e.getKey());
+        }
+        decided.removeAll(poison);
+        if (decided.isEmpty()) return 0;
+
         int n = 0;
+        boolean changed = true;
+        while (changed) {
+            changed = false;
+            ins = ClassIO.list(m);
+            // Both target sets are invariant within one pass: the instruction
+            // list only mutates at a fold, which breaks out of the loop
+            // immediately. Computing them once per pass instead of once per
+            // candidate instruction turns an O(n^2) scan with per-candidate
+            // HashSet allocation into O(n) per pass (profiled with JFR).
+            Set<LabelNode> insnTargets = ClassIO.jumpInsnTargets(m);
+            Set<LabelNode> allTargets = ClassIO.jumpTargets(m);
+            for (int k = 1; k < ins.size(); k++) {
+                AbstractInsnNode cur = ins.get(k);
+                int op = cur.getOpcode();
+                // the loaded value may sit a few stack-neutral instructions
+                // (iinc) below the branch, or deep under a pure expression the
+                // branch was shuffled behind
+                AbstractInsnNode load = null;
+                for (int j = k - 1, back = 0; j >= 0 && back < 12; j--, back++) {
+                    AbstractInsnNode x = ins.get(j);
+                    // metadata, zero-byte labels and iinc are all transparent
+                    // here; a label that is a real jump target still blocks
+                    // via rangeCleanJumpsOnly below
+                    if (x instanceof LineNumberNode || x instanceof FrameNode
+                            || x instanceof LabelNode) { back--; continue; }
+                    if (x.getOpcode() == Opcodes.IINC) continue;
+                    load = x;
+                    break;
+                }
+                if (!(load instanceof VarInsnNode v) || !decided.contains(v.var)) {
+                    AbstractInsnNode prod = Rewriter.findProducerWords(m, ins, k, 1,
+                            insnTargets);
+                    if (prod instanceof VarInsnNode pv && decided.contains(pv.var)
+                            && pv.getOpcode() == Opcodes.ILOAD)
+                        load = prod;
+                }
+                if (!(load instanceof VarInsnNode v) || !decided.contains(v.var)) continue;
+                boolean isNull = kind.get(v.var) == 'n';
+                if (isNull) {
+                    if (op != Opcodes.IFNULL && op != Opcodes.IFNONNULL) continue;
+                } else {
+                    if (op < Opcodes.IFEQ || op > Opcodes.IFLE) continue;
+                }
+                if (!rangeCleanJumpsOnly(allTargets, load, cur)) continue;
+                boolean taken = switch (op) {
+                    case Opcodes.IFEQ, Opcodes.IFLE, Opcodes.IFGE, Opcodes.IFNULL -> true;
+                    default -> false;
+                };
+                m.instructions.remove(load);
+                if (taken) m.instructions.set(cur, new JumpInsnNode(Opcodes.GOTO,
+                        ((JumpInsnNode) cur).label));
+                else m.instructions.remove(cur);
+                n += 2;
+                changed = true;
+                break;
+            }
+        }
+        return n;
+    }
+
+    /**
+     * ZKM keys live in locals: one store of a literal, then several
+     * {@code lload x; dup2; ldc2_w; lxor; lstore y} chains deriving the keys
+     * the calls actually receive. Two steps make the decompiled shape one
+     * literal per key instead of a XOR web: every read of a slot proven to
+     * hold one constant is replaced by that constant, and the pure dup/arith
+     * windows left behind are evaluated on a symbolic operand stack so each
+     * store receives its folded value directly.
+     *
+     * A slot is proven only when it is written exactly once by a long literal
+     * with no label between the push and the store, every load sits after the
+     * store in instruction order, no branch hops over the store, and no
+     * exception handler can be entered from before it — otherwise a load
+     * could observe the slot's zero default instead of the literal.
+     */
+    static int propagateConstLocals(MethodNode m) {
+        if (Rewriter.hasJsrRet(m)) return 0;
+        List<AbstractInsnNode> ins = ClassIO.list(m);
+        Map<Integer, Long> vals = new HashMap<>();
+        Map<Integer, Integer> storeAt = new HashMap<>();
+        Map<Integer, Integer> writes = new HashMap<>();
+        Map<Integer, List<Integer>> loads = new HashMap<>();
+        for (int i = 0; i < ins.size(); i++) {
+            AbstractInsnNode n = ins.get(i);
+            if (n instanceof VarInsnNode v) {
+                int op = n.getOpcode();
+                if (op == Opcodes.LSTORE) {
+                    writes.merge(v.var, 1, Integer::sum);
+                    // no label may sit between the literal and its store
+                    boolean clean = false;
+                    for (int p = i - 1; p >= 0; p--) {
+                        AbstractInsnNode q = ins.get(p);
+                        if (q instanceof LineNumberNode || q instanceof FrameNode) continue;
+                        clean = !(q instanceof LabelNode) && constLong(q) != null;
+                        break;
+                    }
+                    if (clean) {
+                        AbstractInsnNode p = prevReal(ins, i);
+                        Long c = p == null ? null : constLong(p);
+                        if (c != null) { vals.put(v.var, c); storeAt.put(v.var, i); }
+                    }
+                } else if (op == Opcodes.ISTORE || op == Opcodes.ASTORE
+                        || op == Opcodes.FSTORE || op == Opcodes.DSTORE) {
+                    writes.merge(v.var, 1, Integer::sum);
+                } else if (op == Opcodes.LLOAD) {
+                    loads.computeIfAbsent(v.var, k -> new ArrayList<>()).add(i);
+                }
+            } else if (n instanceof IincInsnNode ii) {
+                writes.merge(ii.var, 1, Integer::sum);
+            }
+        }
+        // jump targets with their source indexes, for cycle detection
+        List<int[]> edges = new ArrayList<>();
+        Map<LabelNode, Integer> labelIdxAll = new HashMap<>();
+        for (int i = 0; i < ins.size(); i++)
+            if (ins.get(i) instanceof LabelNode l) labelIdxAll.put(l, i);
+        for (int i = 0; i < ins.size(); i++) {
+            AbstractInsnNode n = ins.get(i);
+            List<LabelNode> ts = null;
+            if (n instanceof JumpInsnNode jin) ts = List.of(jin.label);
+            else if (n instanceof TableSwitchInsnNode t)
+                ts = new ArrayList<>(t.labels) {{ add(t.dflt); }};
+            else if (n instanceof LookupSwitchInsnNode t)
+                ts = new ArrayList<>(t.labels) {{ add(t.dflt); }};
+            if (ts == null) continue;
+            for (LabelNode t : ts) {
+                Integer ti = labelIdxAll.get(t);
+                if (ti != null) edges.add(new int[]{ti, i});
+            }
+        }
+        Map<Integer, Long> ok = new HashMap<>();
+        for (Map.Entry<Integer, Long> e : vals.entrySet()) {
+            int s = e.getKey();
+            if (writes.getOrDefault(s, 0) != 1) continue;
+            boolean inCycle = false;
+            for (int l : loads.getOrDefault(s, List.of()))
+                for (int[] ed : edges)
+                    if (ed[0] <= l && l <= ed[1]) { inCycle = true; break; }
+            if (inCycle) continue;
+            if (!storeProvable(ins, m, storeAt.get(s))) continue;
+            ok.put(s, e.getValue());
+        }
+        if (ok.isEmpty()) return 0;
+
+        int n = 0;
+        // step 1: replace proven loads with the constant
+        for (int i = 0; i < ins.size(); i++) {
+            AbstractInsnNode x = ins.get(i);
+            if (x instanceof VarInsnNode v && x.getOpcode() == Opcodes.LLOAD
+                    && ok.containsKey(v.var)) {
+                m.instructions.set(x, new LdcInsnNode(ok.get(v.var)));
+                n++;
+            }
+        }
+        n += foldKeyChains(m);
+        return n;
+    }
+
+    /** Branch-over-store and handler-entry guards for one store index. */
+    private static boolean storeProvable(List<AbstractInsnNode> ins, MethodNode m, int s) {
+        Map<LabelNode, Integer> labelIdx = new HashMap<>();
+        for (int i = 0; i < ins.size(); i++)
+            if (ins.get(i) instanceof LabelNode l) labelIdx.put(l, i);
+        for (int j = 0; j < s; j++) {
+            AbstractInsnNode n = ins.get(j);
+            List<LabelNode> targets = null;
+            if (n instanceof JumpInsnNode jin) targets = List.of(jin.label);
+            else if (n instanceof TableSwitchInsnNode t)
+                targets = new ArrayList<>(t.labels) {{ add(t.dflt); }};
+            else if (n instanceof LookupSwitchInsnNode t)
+                targets = new ArrayList<>(t.labels) {{ add(t.dflt); }};
+            if (targets == null) continue;
+            for (LabelNode t : targets) {
+                Integer ti = labelIdx.get(t);
+                if (ti != null && ti > s) return false;
+            }
+        }
+        if (m.tryCatchBlocks != null) for (TryCatchBlockNode t : m.tryCatchBlocks) {
+            Integer hi = labelIdx.get(t.handler);
+            Integer si = labelIdx.get(t.start);
+            if (hi != null && hi > s && (si == null || si < s)) return false;
+        }
+        return true;
+    }
+
+    /**
+     * Folds ZKM's key-derivation chain,
+     * {@code ldc A; (dup2; ldc X; lop; lstore)* pop2}, where every iteration
+     * combines the invariant running value A with a literal and stores the
+     * result. The dup2 copies A and the lxor consumes one copy, so A is
+     * never modified and each store receives exactly {@code A op X}.
+     * Replaced by one literal push per store; the strict grammar keeps the
+     * rewrite away from anything the pattern does not describe.
+     */
+    private static int foldKeyChains(MethodNode m) {
+        int n = 0;
+        boolean changed = true;
+        int iter = 0;
+        while (changed && iter++ < 10) {
+            changed = false;
+            List<AbstractInsnNode> ins = ClassIO.list(m);
+            for (int i = 0; i < ins.size(); i++) {
+                Long a = constLong(ins.get(i));
+                if (a == null) continue;
+                List<Object[]> outs = new ArrayList<>(); // {storeNode, Long}
+                int j = nextReal(ins, i);
+                int last = -1;
+                boolean ok = true;
+                while (true) {
+                    if (j < 0) { ok = false; break; }
+                    AbstractInsnNode d = ins.get(j);
+                    if (d.getOpcode() == Opcodes.POP2) { last = j; break; }
+                    if (d.getOpcode() != Opcodes.DUP2) { ok = false; break; }
+                    int k1 = nextReal(ins, j);
+                    Long x = k1 < 0 ? null : constLong(ins.get(k1));
+                    if (x == null) { ok = false; break; }
+                    int k2 = nextReal(ins, k1);
+                    if (k2 < 0) { ok = false; break; }
+                    int op = ins.get(k2).getOpcode();
+                    if (op != Opcodes.LXOR && op != Opcodes.LAND && op != Opcodes.LOR
+                            && op != Opcodes.LADD && op != Opcodes.LSUB && op != Opcodes.LMUL
+                            && op != Opcodes.LSHL && op != Opcodes.LSHR
+                            && op != Opcodes.LUSHR) { ok = false; break; }
+                    long r = switch (op) {
+                        case Opcodes.LXOR -> a ^ x;
+                        case Opcodes.LAND -> a & x;
+                        case Opcodes.LOR -> a | x;
+                        case Opcodes.LADD -> a + x;
+                        case Opcodes.LSUB -> a - x;
+                        case Opcodes.LMUL -> a * x;
+                        case Opcodes.LSHL -> a << (int) (x & 63);
+                        case Opcodes.LSHR -> a >> (int) (x & 63);
+                        default -> a >>> (int) (x & 63);
+                    };
+                    int k3 = nextReal(ins, k2);
+                    if (k3 < 0 || !(ins.get(k3) instanceof VarInsnNode)
+                            || ins.get(k3).getOpcode() != Opcodes.LSTORE) { ok = false; break; }
+                    outs.add(new Object[]{ins.get(k3), r});
+                    j = nextReal(ins, k3);
+                }
+                if (!ok || last < 0 || outs.isEmpty()) continue;
+                boolean clean = true;
+                for (int q = i; q <= last; q++)
+                    if (ins.get(q) instanceof LabelNode) { clean = false; break; }
+                if (!clean) continue;
+                for (Object[] o : outs)
+                    m.instructions.insertBefore((AbstractInsnNode) o[0],
+                            new LdcInsnNode((Long) o[1]));
+                for (int q = i; q <= last; q++) {
+                    AbstractInsnNode x = ins.get(q);
+                    boolean keep = false;
+                    for (Object[] o : outs) if (o[0] == x) { keep = true; break; }
+                    if (!keep) m.instructions.remove(x);
+                }
+                n += last - i + 1;
+                changed = true;
+                break;
+            }
+        }
+        return n;
+    }
+
+    /** Index of the next real instruction after {@code k}, or -1. */
+    private static int nextReal(List<AbstractInsnNode> ins, int k) {
+        for (int p = k + 1; p < ins.size(); p++) {
+            AbstractInsnNode n = ins.get(p);
+            if (n instanceof LineNumberNode || n instanceof FrameNode) continue;
+            return p;
+        }
+        return -1;
+    }
+
+    /**
+     * Whether the instruction pushes a provably zero int: a literal zero or a
+     * read of a static field the whole-jar analysis proved never written (a
+     * ZKM opaque-predicate flag such as {@code getstatic e:Z}).
+     */
+    private static boolean isProvenZero(AbstractInsnNode p, Map<String, Const> consts) {
+        if (p.getOpcode() == Opcodes.ICONST_0) return true;
+        if (p.getOpcode() == Opcodes.GETSTATIC && p instanceof FieldInsnNode f) {
+            Const c = consts.get(f.owner + "." + f.name);
+            return c instanceof IntConst ic && ic.v() == 0;
+        }
+        return false;
+    }
+
+    /**
+     * Like {@link #rangeClean} but only jump targets block. Try-bound labels
+     * cannot sit between a value's push and the branch that consumes it: an
+     * exception unwinding there would hand the handler the value underneath
+     * the exception reference, which the verifier forbids.
+     */
+    private static boolean rangeCleanJumpsOnly(Set<LabelNode> tgts, AbstractInsnNode from,
+                                               AbstractInsnNode to) {
+        AbstractInsnNode n = from;
+        while (true) {
+            if (n instanceof LabelNode && tgts.contains(n)) return false;
+            if (n == to) break;
+            n = n.getNext();
+            if (n == null) return false;
+        }
+        return true;
+    }
+
+    static int foldSwitches(MethodNode m) {        int n = 0;
         List<AbstractInsnNode> ins = ClassIO.list(m);
         for (int k = 1; k < ins.size(); k++) {
             AbstractInsnNode cur = ins.get(k);

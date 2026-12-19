@@ -31,6 +31,7 @@ public final class MiniInterpreter {
     }
 
     public static final class Bail extends RuntimeException {
+        private static final long serialVersionUID = 1L;
         boolean traced;
         Bail(String m) { super(m); }
     }
@@ -1155,7 +1156,7 @@ public final class MiniInterpreter {
         Uninit() { id = ++seq; }
     }
 
-    @SuppressWarnings("unchecked")
+    @SuppressWarnings({"unchecked", "rawtypes"}) // the interpreter works with erased types
     private static Object invoke(Ctx ctx, ClassNode cn, MethodInsnNode mi,
                                  Deque<Object> st, int op) {
         String k = mi.owner + "." + mi.name + mi.desc;

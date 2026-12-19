@@ -11,6 +11,9 @@ import org.objectweb.asm.tree.MethodNode;
 
 import java.util.*;
 
+// The suite intentionally exercises the deprecated property-based
+// Pipeline.deobfuscateJar(String) entry point to keep that legacy API covered.
+@SuppressWarnings("deprecation")
 public final class AllTests {
     private AllTests() {}
     static int pass = 0;
@@ -161,33 +164,51 @@ check(DesStrings.desInnerEncrypt("1234567", key).length() == 8, "des-blok");
     }
 
     static String runCli(String... cliArgs) throws Exception {
-        List<String> cmd = new ArrayList<>();
-        cmd.add(System.getProperty("java.home") + "/bin/java");
-        cmd.add("-cp");
-        cmd.add(System.getProperty("java.class.path"));
-        cmd.add("com.zkmdeobf.Main");
-        cmd.addAll(Arrays.asList(cliArgs));
-        Process p = new ProcessBuilder(cmd).redirectErrorStream(true).start();
+        Process p = startCli(cliArgs);
+        // Drain the pipe on a side thread BEFORE waitFor: a child that writes
+        // more than the OS pipe buffer blocks in write() while we block in
+        // waitFor() -- a classic subprocess deadlock.
+        java.io.ByteArrayOutputStream buf = new java.io.ByteArrayOutputStream();
+        Thread drain = new Thread(() -> {
+            try { p.getInputStream().transferTo(buf); }
+            catch (Exception ignored) { }
+        });
+        drain.setDaemon(true);
+        drain.start();
         boolean done = p.waitFor(120, java.util.concurrent.TimeUnit.SECONDS);
         if (!done) {
             p.destroyForcibly();
             throw new AssertionError("cli timeout");
         }
-        String out = new String(p.getInputStream().readAllBytes());
-        return out.replace("\r", "").trim();
+        drain.join(5000);
+        return buf.toString(java.nio.charset.StandardCharsets.UTF_8).replace("\r", "").trim();
     }
 
     static int runCliCode(String... cliArgs) throws Exception {
+        Process p = startCli(cliArgs);
+        Thread drain = new Thread(() -> {
+            try { p.getInputStream().transferTo(java.io.OutputStream.nullOutputStream()); }
+            catch (Exception ignored) { }
+        });
+        drain.setDaemon(true);
+        drain.start();
+        boolean done = p.waitFor(120, java.util.concurrent.TimeUnit.SECONDS);
+        if (!done) {
+            p.destroyForcibly();
+            throw new AssertionError("cli timeout");
+        }
+        drain.join(5000);
+        return p.exitValue();
+    }
+
+    private static Process startCli(String... cliArgs) throws Exception {
         List<String> cmd = new ArrayList<>();
         cmd.add(System.getProperty("java.home") + "/bin/java");
         cmd.add("-cp");
         cmd.add(System.getProperty("java.class.path"));
         cmd.add("com.zkmdeobf.Main");
         cmd.addAll(Arrays.asList(cliArgs));
-        Process p = new ProcessBuilder(cmd).redirectErrorStream(true).start();
-        p.waitFor(120, java.util.concurrent.TimeUnit.SECONDS);
-        p.getInputStream().readAllBytes();
-        return p.exitValue();
+        return new ProcessBuilder(cmd).redirectErrorStream(true).start();
     }
 
     public static void testCliHelp() throws Exception {
@@ -2356,6 +2377,11 @@ check(DesStrings.desInnerEncrypt("1234567", key).length() == 8, "des-blok");
     }
 
     public static void main(String[] argv) throws Exception {
+        // Dynamic recovery is OFF by default in the tool (safe default). This
+        // suite exercises the dynamic recovery paths, so it opts in explicitly.
+        // Every fixture it runs is first-party synthetic code built from
+        // corpus/src -- no third-party jar is ever executed here.
+        System.setProperty("zkmdeobf.dyn", "true");
         System.out.println("[step] testCrypto");
         testCrypto();
         System.out.println("[step] testDemo2");
