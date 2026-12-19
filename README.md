@@ -8,7 +8,7 @@ A static deobfuscator for jars protected with **Zelix KlassMaster** (ZKM). It
 restores class, field and method names, decrypts string and integer constants,
 removes ZKM control-flow noise, and emits a verified runnable jar.
 
-Current version: **v1.0.3**
+Current version: **v1.0.4**
 
 (See [CHANGELOG.md](CHANGELOG.md) for what is in development.)
 
@@ -43,21 +43,21 @@ Download the self-contained jar from the
 [releases page](https://github.com/DarkCreative1/zkm-deobfuscator/releases):
 
 ```bash
-java -jar zkm-deobfuscator-1.0.3-all.jar input.jar -o output.jar
+java -jar zkm-deobfuscator-1.0.4-all.jar input.jar -o output.jar
 ```
 
 Restore exact original member names with the ZKM changelog:
 
 ```bash
-java -jar zkm-deobfuscator-1.0.3-all.jar input.jar -o output.jar --map changelog.txt
+java -jar zkm-deobfuscator-1.0.4-all.jar input.jar -o output.jar --map changelog.txt
 ```
 
 Build from source:
 
 ```bash
 ./gradlew build          # compiles, runs the full test suite, builds jars
-./gradlew fatJar         # build/libs/zkm-deobfuscator-<version>-all.jar
-java -jar build/libs/zkm-deobfuscator-<version>-all.jar input.jar -o output.jar
+./gradlew fatJar         # build/libs/zkm-deobfuscator-1.0.4-all.jar
+java -jar build/libs/zkm-deobfuscator-1.0.4-all.jar input.jar -o output.jar
 ```
 
 ## CLI
