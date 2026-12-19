@@ -9,8 +9,13 @@ The project follows Semantic Versioning: `vMAJOR.MINOR.PATCH` tags.
 - Major: breaking changes (removed options, changed defaults that alter
   results for existing commands).
 
-The project version lives in `gradle.properties`; the release workflow
-overrides it with `-Pversion=<tag>` and fails if they disagree.
+The project version lives in `gradle.properties` as the single source of
+truth. The release workflow **validates** it instead of overriding it: the
+publish job fails before building if `gradle.properties` disagrees with the
+tag, or if `CHANGELOG.md` has no non-empty `## [X.Y.Z]` section for the
+version being released (previously a missing section silently produced a
+placeholder release description — that is now a hard error). Release notes are
+extracted from that CHANGELOG section.
 
 ## Cutting a release
 
@@ -24,6 +29,8 @@ overrides it with `-Pversion=<tag>` and fails if they disagree.
    ./gradlew deobfuscateAll   # corpus jars must regenerate byte-identical
    sha256sum -c lib/SHA256SUMS
    ```
+   Also confirm `gradle.properties` already says the new version and
+   `CHANGELOG.md` has the `## [X.Y.Z]` section — the workflow fails otherwise.
 3. **Tag and push.**
    ```bash
    git tag v1.1.0

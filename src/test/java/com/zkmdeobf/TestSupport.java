@@ -8,9 +8,13 @@ import org.objectweb.asm.Opcodes;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
@@ -32,13 +36,35 @@ final class TestSupport implements Opcodes {
 
     static Process startMain(String... args) throws IOException {
         String javaBin = Path.of(System.getProperty("java.home"), "bin", "java").toString();
-        String[] cmd = new String[args.length + 4];
-        cmd[0] = javaBin;
-        cmd[1] = "-cp";
-        cmd[2] = testClasspath();
-        cmd[3] = "com.zkmdeobf.Main";
-        System.arraycopy(args, 0, cmd, 4, args.length);
+        List<String> cmd = new ArrayList<>();
+        cmd.add(javaBin);
+        String agent = jacocoAgentArg("cli");
+        if (agent != null) cmd.add(agent);
+        cmd.add("-cp");
+        cmd.add(testClasspath());
+        cmd.add("com.zkmdeobf.Main");
+        cmd.addAll(Arrays.asList(args));
         return new ProcessBuilder(cmd).redirectErrorStream(true).start();
+    }
+
+    /**
+     * Returns the {@code -javaagent} argument that instruments a subprocess
+     * for JaCoCo, or null when coverage is not enabled (the Gradle build sets
+     * {@code zkm.jacoco.agent} only under {@code -Pcoverage}). Subprocesses
+     * append to per-kind exec files that the Jacoco report merges, so CLI and
+     * corpus-suite coverage is included in the report.
+     */
+    static String jacocoAgentArg(String execName) {
+        String agent = System.getProperty("zkm.jacoco.agent");
+        if (agent == null || agent.isBlank()) return null;
+        String dir = System.getProperty("zkm.jacoco.execDir", "build/jacoco/subprocess");
+        try {
+            Files.createDirectories(Path.of(dir));
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+        return "-javaagent:" + agent + "=destfile="
+                + Path.of(dir, execName + ".exec").toAbsolutePath() + ",append=true";
     }
 
     /** Runs the CLI in a subprocess, draining the pipe concurrently. */

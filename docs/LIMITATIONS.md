@@ -38,9 +38,36 @@ Honest boundaries of the tool as of the current development state.
 
 - `--dyn` and `--run` execute jar bytecode **without sandboxing**. Heap limits,
   timeouts and output caps bound resources; they do not isolate behavior.
+- Execution details worth knowing:
+  - The `--run` child JVM inherits your user privileges, environment
+    variables and network access; `-Xmx512m` bounds only its heap.
+  - The `--run` timeout destroys the **direct child only**. Grandchildren the
+    child spawned are not tracked and may survive the timeout.
+  - The 1 MiB console-output cap truncates what is *captured*; it does not
+    stop the child, which keeps running until it exits or the timeout fires.
+  - `--run` executes the **output** jar, so everything in "Verification
+    limits" above applies to what it runs.
 - Archive caps (64 MiB/entry, 512 MiB total, 200k entries) bound memory
   consumption; they are not a defense against every decompression-bomb variant
   (e.g., extreme compression ratios within the byte caps are accepted).
+
+## Atomic-write fallback behavior
+
+Output (and `--json` report) writing uses a temp file in the **same
+directory** as the target, re-reads the temp file to prove it is well-formed,
+and only then moves it over the target:
+
+- Normally the move uses `ATOMIC_MOVE` + `REPLACE_EXISTING`, so readers see
+  either the old or the new file, never a mix.
+- If the filesystem rejects atomic moves (`AtomicMoveNotSupportedException`),
+  the code falls back to a plain `REPLACE_EXISTING` move. The temp file is
+  still complete and verified before the move, and is deleted on any failure —
+  but the final move itself is then **not guaranteed atomic**: a OS crash in
+  the middle of that move could leave the target inconsistent. This fallback
+  is rare (the temp file lives in the same directory, so cross-device moves
+  should not occur) but it is a real limitation, not a guarantee.
+- A failed write never deletes or truncates a pre-existing target, and no
+  `.tmp` files are left behind (covered by `AtomicOutputTest`).
 
 ## Platform limits
 

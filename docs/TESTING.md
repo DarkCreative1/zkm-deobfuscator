@@ -45,23 +45,27 @@ is first-party demo code built from `corpus/src/`.
 It is gradually being organized into the JUnit suites above; the wrapping
 test guarantees no assertion is lost during the migration.
 
-## Coverage caveat (read before quoting numbers)
+## Coverage: what is instrumented
 
-The JaCoCo report instruments the Gradle test worker JVM only. Two large
-parts of the suite deliberately run in **subprocesses** and are therefore not
-instrumented:
+Running `./gradlew test -Pcoverage` instruments more than the test worker:
 
-- `RegressionCorpusTest` runs `AllTests` in a subprocess (isolation from
-  worker-JVM state; `AllTests` sets global system properties and spawns its
-  own CLI subprocesses that need a real classpath);
-- the CLI tests spawn `Main` in a subprocess (the CLI exits via
-  `System.exit`).
+- the Gradle test worker JVM (in-process JUnit tests);
+- the `AllTests` corpus-suite subprocess (`RegressionCorpusTest`);
+- every CLI subprocess spawned through `TestSupport.startMain` (`CliTest`,
+  `TimeoutTest`, `JsonReportTest`).
 
-So the reported percentage (roughly 13 % instruction coverage at the time of
-writing) covers the in-process JUnit tests, not the whole suite. Treat it as a
-floor, not a project-wide figure. Raising it means either running `AllTests`
-in-process behind a property-leak guard, or attaching the JaCoCo agent to the
-subprocesses — both are listed as future work, not done yet.
+The build extracts `jacocoagent.jar` from the resolved `org.jacoco.agent`
+artifact (the same thing the Gradle plugin does for the worker), hands it to
+the subprocesses via `zkm.jacoco.agent` / `zkm.jacoco.execDir` system
+properties, and merges their per-kind `.exec` files
+(`build/jacoco/subprocess/alltests.exec`, `cli.exec`) into the report.
+
+Measured on the current suite: ~71 % instruction / ~76 % line coverage
+(previously ~13 % when only the worker was instrumented).
+
+Honest gaps that remain: CLI subprocesses that `AllTests` spawns through its
+own internal `runCli` helper are not instrumented (they inherit no agent),
+and `--run` child JVMs started by `ProcessRunner` are not instrumented either.
 
 ## CI matrix
 

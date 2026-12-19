@@ -58,23 +58,36 @@ jobs:
       - name: Verify vendored dependency checksums
         run: sha256sum -c lib/SHA256SUMS
 
-      - name: Align the project version with the tag
+      - name: Validate release inputs (version + changelog consistency)
         run: |
           set -euo pipefail
-          expected='${{ steps.version.outputs.version }}'
-          actual=$(./gradlew properties --no-daemon -q -Pversion="$expected" \
-                    | sed -n 's/^version: //p' | head -1)
-          if [ "$actual" != "$expected" ]; then
-            echo "::error::build reports version '$actual' but the tag is '$expected'"
+          version='${{ steps.version.outputs.version }}'
+          # 1. gradle.properties is the single source of truth for the version
+          #    and must already match the tag being published.
+          declared=$(sed -n 's/^version=//p' gradle.properties | tr -d '\r' | head -1)
+          if [ "$declared" != "$version" ]; then
+            echo "::error::gradle.properties declares version '$declared' but the tag is 'v$version'."
+            echo "::error::Bump gradle.properties (and CHANGELOG.md) before tagging."
             exit 1
           fi
-          echo "project version is $actual"
+          # 2. CHANGELOG.md must contain a non-empty section for this version,
+          #    otherwise the release notes would be a placeholder.
+          if ! awk -v ver="$version" '
+            $0 ~ "^## \\[" ver "\\]" { insection=1; next }
+            insection && /^## \[/ { insection=0 }
+            insection && NF { found=1 }
+            END { exit (found ? 0 : 1) }
+          ' CHANGELOG.md; then
+            echo "::error::CHANGELOG.md has no non-empty '## [$version]' section."
+            echo "::error::Move the [Unreleased] notes into a '## [$version] - <date>' section before tagging."
+            exit 1
+          fi
+          echo "gradle.properties and CHANGELOG.md are consistent with v$version"
 
       - name: Build, test, and verify (publishing is gated on this)
         run: |
           set -euo pipefail
-          ./gradlew build fatJar smokeTestFatJar sbom --no-daemon -Pcoverage \
-            "-Pversion=${{ steps.version.outputs.version }}"
+          ./gradlew build fatJar smokeTestFatJar sbom --no-daemon -Pcoverage
 
       - name: Verify the jar is self-contained on JDK 17
         run: |
@@ -112,16 +125,14 @@ jobs:
         run: |
           set -euo pipefail
           version='${{ steps.version.outputs.version }}'
-          if [ -f CHANGELOG.md ]; then
-            awk -v ver="$version" '
-              $0 ~ "^## \\[" ver "\\]" { insection=1; next }
-              insection && /^## \[/ { exit }
-              insection { print }
-            ' CHANGELOG.md > /tmp/release-notes.md
-          fi
+          awk -v ver="$version" '
+            $0 ~ "^## \\[" ver "\\]" { insection=1; next }
+            insection && /^## \[/ { exit }
+            insection { print }
+          ' CHANGELOG.md > /tmp/release-notes.md
           if [ ! -s /tmp/release-notes.md ]; then
-            echo "No CHANGELOG.md section for $version; using a placeholder." > /tmp/release-notes.md
-            echo "See CHANGELOG.md for details." >> /tmp/release-notes.md
+            echo "::error::empty release notes for $version (the validation step should have caught this)"
+            exit 1
           fi
           cat /tmp/release-notes.md
 

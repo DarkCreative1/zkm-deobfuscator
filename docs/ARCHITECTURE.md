@@ -64,6 +64,8 @@ jar).
 3. **Output boundary (`Verifier` + atomic write in `ClassIO`/`Main`).**
    Nothing reaches the destination path unless it re-parses, recomputes
    frames, resolves references, and re-reads cleanly from the temp file.
+   The final move is atomic where the filesystem supports it, with a
+   documented plain-move fallback (see `docs/LIMITATIONS.md`).
 4. **Subprocess boundary (`ProcessRunner`).** `--run` children get `-Xmx`, a
    wall-clock timeout, a capture cap, and guaranteed destruction.
 

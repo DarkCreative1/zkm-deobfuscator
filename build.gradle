@@ -58,10 +58,28 @@ if (providers.gradleProperty('coverage').isPresent()) {
     jacoco {
         toolVersion = '0.8.12'
     }
+    // Subprocess tests (the AllTests corpus suite and the CLI tests) run in
+    // separate JVMs, which the test worker's agent does not instrument.
+    // The resolved org.jacoco.agent artifact is a wrapper zip; the Gradle
+    // plugin extracts jacocoagent.jar from it for the worker. Do the same and
+    // hand the extracted agent to the subprocesses, which append to per-kind
+    // .exec files that the report merges below.
+    def agentWrapper = configurations.jacocoAgent.singleFile
+    def jacocoBuildDir = layout.buildDirectory.dir('jacoco').get().asFile
+    def subprocessExecDir = new File(jacocoBuildDir, 'subprocess')
+    tasks.register('extractJacocoAgentForSubprocesses', Copy) {
+        from(zipTree(agentWrapper)) { include 'jacocoagent.jar' }
+        into(jacocoBuildDir)
+    }
     tasks.named('test') {
+        dependsOn 'extractJacocoAgentForSubprocesses'
+        systemProperty 'zkm.jacoco.agent', new File(jacocoBuildDir, 'jacocoagent.jar').absolutePath
+        systemProperty 'zkm.jacoco.execDir', subprocessExecDir.absolutePath
         finalizedBy 'jacocoTestReport'
     }
     tasks.named('jacocoTestReport') {
+        executionData = files(tasks.named('test').get().jacoco.destinationFile,
+                fileTree(subprocessExecDir) { include '*.exec' })
         reports {
             xml.required = true
             html.required = true

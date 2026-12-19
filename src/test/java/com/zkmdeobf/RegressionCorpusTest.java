@@ -6,6 +6,8 @@ import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -22,9 +24,17 @@ class RegressionCorpusTest {
     @Test
     void allTestsSuitePasses() throws Exception {
         String javaBin = Path.of(System.getProperty("java.home"), "bin", "java").toString();
-        Process p = new ProcessBuilder(javaBin, "-Xmx3g", "-cp", TestSupport.testClasspath(),
-                "com.zkmdeobf.AllTests")
-                .redirectErrorStream(true).start();
+        List<String> cmd = new ArrayList<>();
+        cmd.add(javaBin);
+        cmd.add("-Xmx3g");
+        // Instrument the subprocess too when coverage is enabled, so the
+        // corpus suite's coverage appears in the JaCoCo report.
+        String agent = TestSupport.jacocoAgentArg("alltests");
+        if (agent != null) cmd.add(agent);
+        cmd.add("-cp");
+        cmd.add(TestSupport.testClasspath());
+        cmd.add("com.zkmdeobf.AllTests");
+        Process p = new ProcessBuilder(cmd).redirectErrorStream(true).start();
         ByteArrayOutputStream buf = new ByteArrayOutputStream();
         Thread drain = new Thread(() -> {
             try (InputStream in = p.getInputStream()) {
